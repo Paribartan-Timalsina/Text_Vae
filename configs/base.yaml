@@ -1,4 +1,4 @@
-# Base configuration — shared across all pipelines
+# Settings shared by every run.
 seed: 42
 
 paths:
@@ -8,8 +8,8 @@ paths:
   output_dir: "outputs"
 
 encoder:
-  model_name: "bert-base-uncased"    # Pretrained encoder model
-  hidden_dim: 768                     # Must match model's hidden size
-  max_context_len: 384                # Max tokens for context passage
-  max_question_len: 64                # Max tokens for question
-  unfreeze_top_n: 0                   # Keep entire encoder frozen
+  model_name: "bert-base-uncased"
+  hidden_dim: 768
+  max_context_len: 384    # SQuAD context length, in tokens.
+  max_question_len: 64    # SQuAD question length, in tokens.
+  unfreeze_top_n: 0       # Keep the encoder frozen.

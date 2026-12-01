@@ -10,31 +10,20 @@ def reparameterize(
     log_var: torch.Tensor,
     deterministic: bool = False,
 ) -> torch.Tensor:
-    """Sample z via the reparameterization trick.
+    """Sample ``z = mu + sigma * eps`` with ``eps ~ N(0, I)``.
 
-    When *deterministic* is True the mean is returned directly.
+    With *deterministic* set, the mean is returned instead of a sample.
     """
     if deterministic:
         return mu
-    log_var = log_var.clamp(-10.0, 6.0)  # guard against overflow before exp
+    log_var = log_var.clamp(-10.0, 6.0)  # keeps exp() finite
     std = torch.exp(0.5 * log_var)
     eps = torch.randn_like(std)
     return mu + std * eps
 
 
-def kl_divergence(
-    mu: torch.Tensor,
-    log_var: torch.Tensor,
-    mask: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """KL(q(z|x) || N(0, I)), summed over latent dims, averaged over batch.
-
-    Parameters
-    ----------
-    mu, log_var : Tensor (B, ...D) — latent parameters with arbitrary
-        non-batch shape (e.g. (B, D) for pooled, (B, K, D) for sequence).
-    mask : Tensor, optional
-        Ignored (kept for backward compatibility).
-    """
+def kl_divergence(mu: torch.Tensor, log_var: torch.Tensor) -> torch.Tensor:
+    """KL(q(z|x) || N(0, I)), summed over latent dimensions and averaged over
+    the batch. ``mu`` and ``log_var`` have shape ``(B, ...)``."""
     kl_per_dim = -0.5 * (1 + log_var - mu.pow(2) - log_var.exp())
     return kl_per_dim.mean(dim=0).sum()

@@ -27,11 +27,11 @@ def test_scheduler_warmup():
     opt = create_optimizer(model.parameters(), lr=1e-3, weight_decay=0.0)
     scheduler = create_scheduler(opt, warmup_steps=10, total_steps=100)
 
-    # At step 0 the multiplier is 0/10 = 0 → lr ≈ 0
+    # At step 0 the multiplier is 0/10 = 0 -> lr ≈ 0
     lr_at_0 = scheduler.get_last_lr()[0]
     assert lr_at_0 < 1e-10, f"LR at step 0 should be near 0, got {lr_at_0}"
 
-    # After 5 steps the multiplier is 5/10 = 0.5 → lr = 0.5 * base_lr
+    # After 5 steps the multiplier is 5/10 = 0.5 -> lr = 0.5 * base_lr
     for _ in range(5):
         scheduler.step()
     lr_at_5 = scheduler.get_last_lr()[0]

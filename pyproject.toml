@@ -1,7 +1,7 @@
 [project]
 name = "vae"
 version = "0.1.0"
-description = "Standalone SequenceVAE pipeline (extracted from Latent-Text-Diffusion-Model)"
+description = "Sentence VAE built from frozen pretrained language models"
 requires-python = ">=3.12"
 dependencies = [
     "datasets>=4.8.4",

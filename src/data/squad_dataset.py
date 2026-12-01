@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 from typing import Any, List
 
 import torch
@@ -13,28 +12,13 @@ from transformers import PreTrainedTokenizerFast
 from src.data.tokenization import NULL_TOKEN, get_null_token_id
 
 
-@dataclass
-class SQuADItem:
-    """Single tokenized SQuAD v2 example."""
-
-    context_ids: torch.Tensor
-    context_mask: torch.Tensor
-    question_ids: torch.Tensor
-    question_mask: torch.Tensor
-    answer_ids: torch.Tensor
-    answer_mask: torch.Tensor
-    is_answerable: bool
-    answer_text: str
-    all_answer_texts: List[str] = field(default_factory=list)
-
-
 def _tokenize_and_pad(
     tokenizer: PreTrainedTokenizerFast,
     text: str,
     max_len: int,
     add_special_tokens: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Tokenize *text*, truncate/pad to *max_len*, return (ids, mask)."""
+    """Tokenize *text*, truncating or padding to *max_len*. Returns ``(ids, mask)``."""
     enc = tokenizer(
         text,
         max_length=max_len,
@@ -51,12 +35,11 @@ def make_decoder_target(
     text: str,
     max_len: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Tokenize *text* with the decoder tokenizer and append its EOS marker.
+    """Tokenize *text* with the decoder tokenizer and append EOS.
 
-    Returns ``(ids, mask)`` padded to ``max_len``. The EOS token is placed
-    right after the last real token (when room remains) and included in the
-    mask, so the causal decoder is trained to emit it and stop. No BOS/special
-    tokens are added here — the decoder prepends its own ``<start>`` handling.
+    Returns ``(ids, mask)`` padded to *max_len*. EOS follows the last real
+    token when there is room and is covered by the mask, so the decoder is
+    trained to emit it and stop.
     """
     ids, mask = _tokenize_and_pad(
         decoder_tokenizer, text, max_len, add_special_tokens=False
@@ -71,16 +54,23 @@ def make_decoder_target(
 
 
 class SQuADDataset(Dataset):
-    """Wraps HuggingFace SQuAD v2 with on-the-fly tokenization.
+    """SQuAD v2 with on-the-fly tokenization.
+
+    Unanswerable questions use the ``[NULL_ANS]`` token as their answer text.
 
     Parameters
     ----------
     split:
-        ``"train"`` or ``"validation"``.
+        ``"train"`` or ``"validation"``. Ignored when *data* is given.
     tokenizer:
-        A tokenizer that already has ``[NULL_ANS]`` registered.
+        Encoder tokenizer with ``[NULL_ANS]`` registered.
     max_context_len, max_question_len, max_answer_len:
-        Maximum token lengths for each field.
+        Maximum token lengths of each field.
+    data:
+        A preloaded HuggingFace dataset to use instead of loading *split*.
+    decoder_tokenizer, dec_max_answer_len:
+        When given, each item also carries the answer tokenized in the
+        decoder's vocabulary (``dec_answer_ids``, ``dec_answer_mask``).
     """
 
     def __init__(
@@ -99,24 +89,17 @@ class SQuADDataset(Dataset):
         self.max_question_len = max_question_len
         self.max_answer_len = max_answer_len
         self.null_token_id = get_null_token_id(tokenizer)
-        # Optional second tokenizer for the *decoder* reconstruction target
-        # (the frozen causal LM generates in its own vocabulary, distinct from
-        # the BERT encoder vocab). When set, each item also carries
-        # ``dec_answer_ids`` / ``dec_answer_mask``.
         self.decoder_tokenizer = decoder_tokenizer
         self.dec_max_answer_len = dec_max_answer_len or max_answer_len
 
         self.data = data if data is not None else load_dataset("squad_v2", split=split)
 
-    # ------------------------------------------------------------------
     def __len__(self) -> int:
         return len(self.data)
 
-    # ------------------------------------------------------------------
     def __getitem__(self, idx: int) -> dict[str, Any]:
         example = self.data[idx]
 
-        # Context & question
         context_ids, context_mask = _tokenize_and_pad(
             self.tokenizer,
             example["context"],
@@ -128,7 +111,6 @@ class SQuADDataset(Dataset):
             self.max_question_len,
         )
 
-        # Answer handling
         answers = example["answers"]
         all_answer_texts: List[str] = answers["text"] if answers["text"] else []
 
@@ -139,10 +121,7 @@ class SQuADDataset(Dataset):
             answer_text = NULL_TOKEN
             is_answerable = False
 
-        # Skip [CLS] (constant prefix wastes a position), but DO append [SEP] as
-        # an end-of-sequence marker so the decoder learns where to stop. Without
-        # it the autoregressive decoder always emits max_answer_len tokens and
-        # trailing junk pollutes EM/F1.
+        # No [CLS]; a trailing [SEP] marks the end of the answer.
         answer_ids, answer_mask = _tokenize_and_pad(
             self.tokenizer,
             answer_text,
@@ -168,9 +147,6 @@ class SQuADDataset(Dataset):
             "all_answer_texts": all_answer_texts,
         }
 
-        # Decoder-vocabulary reconstruction target (when a decoder tokenizer is
-        # configured). Appends the decoder EOS as the end-of-sequence marker so
-        # the causal decoder learns where to stop.
         if self.decoder_tokenizer is not None:
             dec_ids, dec_mask = make_decoder_target(
                 self.decoder_tokenizer, answer_text, self.dec_max_answer_len

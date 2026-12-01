@@ -14,10 +14,6 @@ from src.config.schema import Config, QualityGateConfig
 from src.pipelines.quality_gate import run_quality_gate
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
 _EXPECTED_CHECKS = {
     "recon_accuracy",
     "mean_kl",
@@ -36,8 +32,8 @@ def _make_config_with_low_thresholds(tiny_config: Config) -> Config:
         min_mean_kl=0.0,
         min_active_dims=0,
         min_centroid_distance=0.0,
-        active_dim_variance_threshold=1e9,  # nothing will be "active" — but threshold is 0
-        max_dead_slots=K,  # untrained model collapses every slot — accept all
+        active_dim_variance_threshold=1e9,  # no dimension counts as active
+        max_dead_slots=K,  # so allow every slot to be dead
         min_active_in_any_slot=0,
     )
     return _replace(tiny_config, quality_gate=qg)
@@ -73,15 +69,11 @@ def _make_fake_loader(config: Config, n: int = 4) -> DataLoader:
 
 
 def _make_vae(config: Config) -> nn.Module:
-    """Synthetic fake VAE (no BERT/GPT-2) implementing the new interface."""
+    """Stand-in VAE that needs no pretrained weights."""
     from tests.conftest import make_fake_vae
 
     return make_fake_vae(config)
 
-
-# ---------------------------------------------------------------------------
-# Tests
-# ---------------------------------------------------------------------------
 
 def test_good_vae_passes(tiny_config: Config):
     """A VAE evaluated against very low thresholds should pass the gate."""
@@ -99,7 +91,7 @@ def test_good_vae_passes(tiny_config: Config):
 
 def test_report_always_complete(tiny_config: Config):
     """Report should always contain all expected check names regardless of outcome."""
-    cfg = tiny_config  # default thresholds (may or may not pass)
+    cfg = tiny_config
     vae = _make_vae(cfg)
     loader = _make_fake_loader(cfg, n=4)
     device = torch.device("cpu")
@@ -109,7 +101,6 @@ def test_report_always_complete(tiny_config: Config):
     missing = _EXPECTED_CHECKS - set(report.keys())
     assert not missing, f"Report missing checks: {missing}"
 
-    # Each check must have value, passed, threshold keys
     for name, entry in report.items():
         assert "value" in entry, f"Check '{name}' missing 'value'"
         assert "passed" in entry, f"Check '{name}' missing 'passed'"

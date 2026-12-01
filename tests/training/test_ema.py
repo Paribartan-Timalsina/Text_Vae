@@ -82,7 +82,7 @@ def test_start_step_respected():
 
 
 def test_state_dict_round_trip():
-    """save → load state dict: shadow tensors should match."""
+    """save -> load state dict: shadow tensors should match."""
     model = _simple_model()
     ema = EMAManager(model, decay=0.99, start_step=5)
 

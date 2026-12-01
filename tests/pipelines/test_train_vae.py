@@ -14,16 +14,12 @@ from src.config.schema import Config, VAETrainingConfig
 from src.pipelines.train_vae import train_vae
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
 
 def _make_fake_loader(config: Config, n_batches: int = 4) -> DataLoader:
     """Return a DataLoader yielding random batches shaped like SQuAD batches."""
     B = config.vae_training.batch_size
     L = config.vae_arch.max_answer_len
-    V = 100  # tiny vocab
+    V = 100
 
     answer_ids_list = []
     answer_mask_list = []
@@ -46,8 +42,7 @@ def _make_fake_loader(config: Config, n_batches: int = 4) -> DataLoader:
         return {
             "answer_ids": ids_t,
             "answer_mask": mask_t,
-            # Decoder-vocab target — reuse the same tiny ids/mask (fake VAE uses
-            # the same vocab for encoder and decoder sides).
+            # The stand-in VAE shares one vocabulary between encoder and decoder.
             "dec_answer_ids": ids_t,
             "dec_answer_mask": mask_t,
             "is_answerable": torch.stack(ans),
@@ -58,19 +53,15 @@ def _make_fake_loader(config: Config, n_batches: int = 4) -> DataLoader:
 
 
 def _make_tiny_vae(config: Config) -> nn.Module:
-    """Synthetic fake VAE (no BERT/GPT-2) implementing the new interface."""
+    """Stand-in VAE that needs no pretrained weights."""
     from tests.conftest import make_fake_vae
 
     return make_fake_vae(config)
 
 
-# ---------------------------------------------------------------------------
-# Tests
-# ---------------------------------------------------------------------------
-
 
 def test_one_epoch_runs(tiny_config: Config, monkeypatch):
-    """Training for 2 steps should complete without raising."""
+    """A short training run completes and returns a metrics dict."""
     tc = tiny_config.vae_training
     from dataclasses import replace as _replace
 
@@ -81,7 +72,6 @@ def test_one_epoch_runs(tiny_config: Config, monkeypatch):
     train_loader = _make_fake_loader(cfg, n_batches=2)
     val_loader = _make_fake_loader(cfg, n_batches=1)
 
-    # Monkey-patch train_vae to use our fake VAE (no BERT)
     import src.pipelines.train_vae as tv_mod
 
     original_seq_vae = None
@@ -105,7 +95,7 @@ def test_one_epoch_runs(tiny_config: Config, monkeypatch):
 
 
 def test_loss_decreases(tiny_config: Config, monkeypatch):
-    """Training for 20 steps on the same batch should reduce loss."""
+    """Training on a repeated batch reduces the loss."""
     from dataclasses import replace as _replace
 
     new_tc = _replace(
@@ -114,20 +104,18 @@ def test_loss_decreases(tiny_config: Config, monkeypatch):
         patience=100,
         learning_rate=1e-2,
         beta_start=0.0,
-        beta_end=0.0,  # zero KL makes recon easier to minimise
+        beta_end=0.0,  # reconstruction loss only
         beta_warmup_steps=1,
-        val_every_n_steps=1000,  # skip val during loss measurement run
+        val_every_n_steps=1000,  # no validation during the run
     )
     cfg = _replace(tiny_config, vae_training=new_tc)
     device = torch.device("cpu")
 
-    # Repeat the SAME batch so the model can overfit
+    # The same batch is repeated so that the model can overfit it.
     B = cfg.vae_training.batch_size
     L = cfg.vae_arch.max_answer_len
     V = 100
 
-    # Use a fixed seed so the batch + model init are deterministic *before*
-    # train_vae resets the seed via seed_everything(config.seed).
     torch.manual_seed(0)
     fixed_ids = torch.randint(0, V, (B, L))
     fixed_mask = torch.ones(B, L, dtype=torch.long)
@@ -135,7 +123,7 @@ def test_loss_decreases(tiny_config: Config, monkeypatch):
 
     class _RepeatDataset(torch.utils.data.Dataset):
         def __len__(self):
-            return 40 * B  # more steps → reliable convergence under any global seed
+            return 200 * B  # 200 steps, enough for the drop to exceed sampling noise
 
         def __getitem__(self, idx):
             return fixed_ids[idx % B], fixed_mask[idx % B], fixed_ans[idx % B]
@@ -171,7 +159,6 @@ def test_loss_decreases(tiny_config: Config, monkeypatch):
     old_cls = tv_mod.SequenceVAE
     tv_mod.SequenceVAE = _FakeVAECls
 
-    # Record losses manually
     losses: list[float] = []
     original_forward = vae_instance.forward
 

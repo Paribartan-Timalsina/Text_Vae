@@ -36,10 +36,10 @@ def test_clip_large_gradient():
 def test_accumulation_logic():
     """accumulation_step should return True only on multiples of accum_steps."""
     accum = 4
-    assert accumulation_step(3, accum) is False, "step=3, accum=4 → False"
-    assert accumulation_step(4, accum) is True,  "step=4, accum=4 → True"
-    assert accumulation_step(8, accum) is True,  "step=8, accum=4 → True"
-    assert accumulation_step(5, accum) is False, "step=5, accum=4 → False"
+    assert accumulation_step(3, accum) is False, "step=3, accum=4 -> False"
+    assert accumulation_step(4, accum) is True,  "step=4, accum=4 -> True"
+    assert accumulation_step(8, accum) is True,  "step=8, accum=4 -> True"
+    assert accumulation_step(5, accum) is False, "step=5, accum=4 -> False"
 
 
 def test_accumulation_logic_single_step():

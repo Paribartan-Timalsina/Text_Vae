@@ -1,19 +1,19 @@
-"""Compute LangVAE-comparable disentanglement metrics for a trained VAE.
+"""Compute disentanglement metrics for a trained VAE.
 
-Loads a trained ``SequenceVAE`` checkpoint, encodes the SRL-annotated
-EntailmentBank explanatory sentences (from ``saf-datasets``) to deterministic
-latent means, and scores z-diff / z-min-var / informativeness via
-:mod:`src.evaluation.disentanglement` — a faithful port of LangSpace's
-disentanglement probe (the metrics in Table 1 of arXiv:2505.00004).
+Encodes the SRL-annotated EntailmentBank explanatory sentences (from the
+``saf-datasets`` package) to their posterior means and scores z-diff,
+z-min-var and informativeness with :mod:`src.evaluation.disentanglement`.
+Latents with K > 1 tokens are mean-pooled to one vector per sentence.
 
-Usage (uses the same CLI/config plumbing as the other pipelines):
+Usage::
 
-    .venv/bin/python -m scripts.eval_disentanglement \
+    python -m scripts.eval_disentanglement \
         --config configs/base.yaml --config configs/vae/default.yaml \
-        [--checkpoint checkpoints/vae_best.pt] [--sample-size 10000] [--seed 42]
+        --config configs/vae/combos/bert_gpt2.yaml \
+        --checkpoint checkpoints/vae_best.pt
 
-The model's latent is ``(B, K, D)``; we mean-pool the K slots to one vector per
-sentence (at K=1 this is a no-op — exactly LangVAE's single-vector setup).
+Results are printed next to the values reported for LangVAE and written to a
+CSV file. Requires ``saf-datasets`` and ``scikit-learn``.
 """
 
 from __future__ import annotations
@@ -24,21 +24,26 @@ from pathlib import Path
 
 import torch
 
+from src.config.loader import load_config
+from src.data.squad_dataset import _tokenize_and_pad
+from src.data.tokenization import create_tokenizer
+from src.evaluation.disentanglement import compute_disentanglement, token_srl_role
+from src.models.vae.vae import SequenceVAE
+from src.training.checkpoint import load_checkpoint
+
 logger = logging.getLogger(__name__)
 
-# LangVAE's reported BERT→GPT-2 (no annotation) row, for side-by-side reference.
+# BERT + GPT-2 results reported for LangVAE (Carvalho et al., 2025, Table 1).
 LANGVAE_BERT_GPT2 = {"z_diff": 0.46, "z_min_var": 0.68, "informativeness": 0.36}
 
 
 def load_srl_sentences(sample_size: int | None) -> tuple[list[str], list[list[str]]]:
-    """Load SRL-annotated EntailmentBank → (surfaces, per-token core-role lists).
+    """Load EntailmentBank sentences with their SRL annotations.
 
-    Uses the same explanatory-sentence corpus as LangVAE. Returns at most
-    ``sample_size`` sentences.
+    Returns the sentence strings and, for each sentence, the role of every
+    token. At most *sample_size* sentences are returned.
     """
     from saf_datasets import EntailmentBankDataSet
-
-    from src.evaluation.disentanglement import token_srl_role
 
     ds = EntailmentBankDataSet.from_resource("pos+lemma+ctag+dep+srl#expl_only-noreps")
     surfaces: list[str] = []
@@ -60,14 +65,11 @@ def encode_latents(
     device: torch.device,
     batch_size: int = 128,
 ) -> torch.Tensor:
-    """Encode sentences to pooled deterministic latents ``(N, D)``.
+    """Encode sentences to their pooled posterior means, ``(N, D)``.
 
-    Tokenizes each sentence the same way training fed the encoder (BERT side,
-    ``add_special_tokens=False`` + appended ``[SEP]``, padded to ``max_len``),
-    takes the posterior mean ``mu`` ``(B, K, D)``, and mean-pools over K.
+    Sentences are tokenized as in training: no ``[CLS]``, a trailing
+    ``[SEP]``, padded to *max_len*.
     """
-    from src.data.squad_dataset import _tokenize_and_pad
-
     sep_id = tokenizer.sep_token_id
     out: list[torch.Tensor] = []
     for start in range(0, len(sentences), batch_size):
@@ -85,7 +87,7 @@ def encode_latents(
         ids_b = torch.stack(ids_list).to(device)
         mask_b = torch.stack(mask_list).to(device)
         _, mu, _ = vae.encode(ids_b, mask_b, deterministic=True)  # (B, K, D)
-        out.append(mu.mean(dim=1).cpu())  # pool K → (B, D)
+        out.append(mu.mean(dim=1).cpu())
     return torch.cat(out, dim=0)
 
 
@@ -100,17 +102,10 @@ def main(argv: list[str] | None = None) -> None:
 
     logging.basicConfig(level=logging.INFO)
 
-    from src.config.loader import load_config
-    from src.data.tokenization import create_tokenizer
-    from src.models.vae.vae import SequenceVAE
-    from src.training.checkpoint import load_checkpoint
-    from src.evaluation.disentanglement import compute_disentanglement
-
     configs = args.config or ["configs/base.yaml", "configs/vae/default.yaml"]
     config = load_config(configs)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    # --- model (mirror eval_vae.py loading) ---
     tokenizer = create_tokenizer(config.encoder.model_name)
     vae = SequenceVAE(config, encoder_vocab_size=len(tokenizer)).to(device)
     ckpt_path = Path(args.checkpoint) if args.checkpoint else Path(config.paths.checkpoint_dir) / "vae_best.pt"
@@ -119,18 +114,15 @@ def main(argv: list[str] | None = None) -> None:
     vae.eval()
     logger.info("Loaded checkpoint %s (step=%s)", ckpt_path, ckpt.get("step"))
 
-    # --- data + encode ---
     surfaces, roles = load_srl_sentences(args.sample_size)
     logger.info("Loaded %d SRL-annotated sentences", len(surfaces))
     Z = encode_latents(vae, surfaces, tokenizer, config.encoder.max_context_len, device)
-    logger.info("Encoded latents: %s (K pooled to one vector)", tuple(Z.shape))
+    logger.info("Encoded latents: %s", tuple(Z.shape))
 
-    # --- metrics ---
     results = compute_disentanglement(Z, roles, seed=args.seed)
 
-    # --- report ---
-    print("\n=== Disentanglement (ours, faithful LangSpace port) ===")
-    print(f"{'metric':<18}{'ours (mean±std)':<22}{'LangVAE BERT→GPT-2':<20}{'better'}")
+    print("\nDisentanglement metrics")
+    print(f"{'metric':<18}{'ours (mean ± std)':<22}{'LangVAE BERT+GPT-2':<20}{'better'}")
     rows = [
         ("z_diff", "↑"),
         ("z_min_var", "↓"),
@@ -143,7 +135,7 @@ def main(argv: list[str] | None = None) -> None:
             continue
         mean, std = results[name]
         ref = LANGVAE_BERT_GPT2.get(name)
-        ref_s = f"{ref:.2f}" if ref is not None else "—"
+        ref_s = f"{ref:.2f}" if ref is not None else "-"
         print(f"{name:<18}{f'{mean:.3f} ± {std:.3f}':<22}{ref_s:<20}{arrow}")
 
     out_path = Path(args.out)

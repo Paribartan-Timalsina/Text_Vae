@@ -1,10 +1,16 @@
-"""Overfit smoke test for the rewritten frozen-backbone VAE.
+"""Overfit a handful of sentences as an end-to-end sanity check.
 
-Confirms the architecture fix: a handful of answers should be reconstructed
-fluently from the latent z after a few hundred steps, and a wrong (rolled) z
-should produce DIFFERENT text (f1_gap > 0). Uses real bert-base + gpt2 on CPU.
+After 200 steps the model should reconstruct each sentence from its own latent
+and produce a different sentence when given another sentence's latent. Runs
+BERT-base and GPT-2 on the CPU.
+
+Usage::
+
+    python -m scripts.overfit_smoke
 """
+
 import dataclasses as dc
+
 import torch
 
 from src.config.schema import Config
@@ -51,7 +57,9 @@ opt = torch.optim.AdamW([p for p in vae.parameters() if p.requires_grad], lr=1e-
 vae.train()
 for step in range(201):
     _, z, mu, lv, ld = vae(enc_ids, enc_mask, dec_ids, dec_mask, beta=0.0)
-    opt.zero_grad(); ld["total"].backward(); opt.step()
+    opt.zero_grad()
+    ld["total"].backward()
+    opt.step()
     if step % 50 == 0:
         print(f"step {step:3d}  recon={ld['recon'].item():.3f}  kl={ld['kl'].item():.3f}")
 
@@ -62,9 +70,9 @@ with torch.no_grad():
     mu_shuf = torch.roll(mu, 1, 0)
     gen_shuf = vae.decode_to_tokens(mu_shuf, strategy="greedy", max_len=L, eos_token_id=dec_tok.eos_token_id)
 
-print("\n--- reconstruction from correct z ---")
+print("\nReconstruction from the sentence's own latent:")
 for t, g in zip(texts, gen):
     print(f"  gold={t!r}\n  pred={dec_tok.decode(g.tolist(), skip_special_tokens=True).strip()!r}")
-print("\n--- reconstruction from WRONG (rolled) z  [should differ → f1_gap>0] ---")
+print("\nReconstruction from another sentence's latent (should differ):")
 for t, g in zip(texts, gen_shuf):
     print(f"  gold={t!r}  pred={dec_tok.decode(g.tolist(), skip_special_tokens=True).strip()!r}")

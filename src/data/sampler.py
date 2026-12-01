@@ -9,10 +9,9 @@ from src.data.squad_dataset import SQuADDataset
 
 
 def create_balanced_sampler(dataset: SQuADDataset) -> WeightedRandomSampler:
-    """Return a ``WeightedRandomSampler`` that balances answerable vs unanswerable.
+    """Sampler that draws answerable and unanswerable examples equally often.
 
-    Each sample is weighted by ``1 / class_count`` so that both classes are
-    sampled with roughly equal probability over an epoch.
+    Each example is weighted by the inverse of its class count.
     """
     answerable_flags = [
         len(dataset.data[i]["answers"]["text"]) > 0

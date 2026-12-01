@@ -39,13 +39,12 @@ def _apply_dot_notation(d: dict, key: str, value: Any) -> dict:
         if part not in target:
             target[part] = {}
         target = target[part]
-    # Try to cast to int/float/bool if possible
     target[parts[-1]] = _cast_value(value)
     return d
 
 
 def _cast_value(value: str) -> Any:
-    """Attempt to cast a string CLI value to int, float, or bool."""
+    """Cast a CLI string to bool, int or float when it parses as one."""
     if value.lower() == "true":
         return True
     if value.lower() == "false":
@@ -82,14 +81,15 @@ def load_config(
 
 def create_config_from_cli(argv: list[str] | None = None) -> Config:
     """Parse CLI arguments and return a validated Config."""
-    parser = argparse.ArgumentParser(description="Latent Diffusion Text Model")
+    parser = argparse.ArgumentParser(description="SequenceVAE")
     parser.add_argument(
         "--config", nargs="+", required=True,
         help="One or more YAML config files to load (merged in order)",
     )
     args, unknown = parser.parse_known_args(argv)
 
-    # Parse --key value pairs from unknown args
+    # Remaining arguments are overrides: "--section.key value". A flag without
+    # a value is read as true.
     cli_overrides: dict[str, str] = {}
     i = 0
     while i < len(unknown):

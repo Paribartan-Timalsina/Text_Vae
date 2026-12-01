@@ -1,48 +1,26 @@
-"""Logging setup for training runs."""
+"""Weights & Biases logging that degrades to a no-op when wandb is unavailable."""
 
 from __future__ import annotations
 
 import logging
 from typing import Any
 
-logger = logging.getLogger("latent_diffusion")
-
-# Set to False if wandb is not installed or fails to initialise at runtime.
-_wandb_ok: bool = False
+logger = logging.getLogger(__name__)
 
 try:
     import wandb as _wandb
-    _wandb_available = True
 except ImportError:
-    _wandb = None  # type: ignore[assignment]
-    _wandb_available = False
+    _wandb = None
+
+# True between a successful init_wandb() and finish_wandb().
+_wandb_ok: bool = False
 
 
-def setup_logging(level: str = "INFO") -> None:
-    """Configure basic logging format."""
-    logging.basicConfig(
-        level=getattr(logging, level.upper()),
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-    )
-
-
-def log_metrics(step: int, metrics: dict[str, Any], prefix: str = "train") -> None:
-    """Log metrics dict at a given step."""
-    parts = [f"{prefix}/step={step}"]
-    for key, value in metrics.items():
-        if isinstance(value, float):
-            parts.append(f"{key}={value:.4f}")
-        else:
-            parts.append(f"{key}={value}")
-    logger.info(" | ".join(parts))
-
-
-def init_wandb(config: dict, project: str = "latent-diffusion-text") -> None:
-    """Initialise a W&B run. Degrades gracefully if wandb is unavailable or auth fails."""
+def init_wandb(config: dict, project: str) -> None:
+    """Start a W&B run. Logging is disabled if wandb is missing or init fails."""
     global _wandb_ok
-    if not _wandb_available:
-        logger.warning("wandb is not installed — run `uv add wandb` to enable W&B logging.")
+    if _wandb is None:
+        logger.warning("wandb is not installed; W&B logging is disabled.")
         _wandb_ok = False
         return
     try:
@@ -50,24 +28,12 @@ def init_wandb(config: dict, project: str = "latent-diffusion-text") -> None:
         _wandb_ok = True
         logger.info("wandb initialised (project=%s, run=%s)", project, _wandb.run.name)
     except Exception as exc:
-        logger.warning("wandb.init failed (%s) — W&B logging disabled for this run.", exc)
+        logger.warning("wandb.init failed (%s); W&B logging is disabled.", exc)
         _wandb_ok = False
 
 
-def is_wandb_active() -> bool:
-    """Return True if a W&B run is initialised and logging is enabled."""
-    return _wandb_ok
-
-
 def log_wandb(metrics: dict[str, Any], step: int | None = None) -> None:
-    """Log metrics to W&B. No-op if wandb is not active.
-
-    When ``step`` is None, wandb auto-increments its internal step on each call.
-    Prefer that over passing explicit step values from mixed sources (per-batch
-    counters vs per-epoch indices): wandb requires step to be monotonically
-    increasing across the whole run, so interleaving a small epoch index after a
-    large batch counter makes wandb silently drop the later log.
-    """
+    """Log scalar metrics. W&B requires *step* to increase monotonically."""
     if not _wandb_ok:
         return
     try:
@@ -85,7 +51,7 @@ def log_wandb_table(
     rows: list[list[Any]],
     step: int | None = None,
 ) -> None:
-    """Log a table of rows (e.g. generated samples) to W&B. No-op if inactive."""
+    """Log *rows* as a W&B table under *key*."""
     if not _wandb_ok:
         return
     try:
@@ -99,7 +65,7 @@ def log_wandb_table(
 
 
 def finish_wandb() -> None:
-    """Finish the current W&B run."""
+    """Finish the current W&B run, if any."""
     global _wandb_ok
     if not _wandb_ok:
         return

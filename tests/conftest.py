@@ -1,9 +1,8 @@
-"""Shared test fixtures for the entire test suite."""
+"""Shared test fixtures."""
 
 import pytest
 import torch
 import torch.nn as nn
-from transformers import AutoTokenizer
 
 from src.config.schema import (
     Config,
@@ -15,20 +14,15 @@ from src.config.schema import (
     QualityGateConfig,
 )
 
-# Tiny vocab used by the synthetic fake VAE / fake loaders below.
 FAKE_VOCAB = 100
 
 
 class FakeVAE(nn.Module):
-    """Lightweight stand-in for ``SequenceVAE`` implementing the post-rewrite
-    interface (no BERT/GPT-2 downloads). Pipeline tests inject this so they can
-    exercise the real ``train_vae`` / ``quality_gate`` plumbing offline.
+    """Small stand-in for ``SequenceVAE`` that needs no pretrained weights.
 
-    Matches the real signatures:
-      * ``encode(ids, mask, deterministic)`` → ``(z, mu, log_var)`` ``(B, K, D)``
-      * ``forward(enc_ids, enc_mask, dec_ids, dec_mask, **kw)`` →
-        ``(logits, z, mu, log_var, loss_dict)`` with logits over the decoder vocab
-      * ``decode_to_tokens(z, ...)`` → ``(B, max_len)`` ids
+    It has the same ``encode``, ``forward`` and ``decode_to_tokens`` signatures
+    and return values as the real model, so the pipeline tests can run the
+    training loop and the quality gate on it.
     """
 
     def __init__(self, config: Config, vocab: int = FAKE_VOCAB) -> None:
@@ -46,7 +40,7 @@ class FakeVAE(nn.Module):
         self.dec = nn.Linear(self.D, vocab)
 
     def encode(self, ids, mask, deterministic: bool = False):
-        h = self.emb(ids).mean(dim=1, keepdim=True) + self.queries.unsqueeze(0)  # (B,K,D)
+        h = self.emb(ids).mean(dim=1, keepdim=True) + self.queries.unsqueeze(0)  # (B, K, D)
         mu = self.mu_head(h)
         log_var = self.logvar_head(h).clamp(-6.0, 4.0)
         if deterministic:
@@ -56,8 +50,7 @@ class FakeVAE(nn.Module):
         return z, mu, log_var
 
     def _logits(self, dec_ids, z):
-        # Teacher-forced: predict each token from the shifted previous token +
-        # K-pooled latent context (so loss can actually decrease in tests).
+        # Predict each token from the previous token and the pooled latent.
         shifted = torch.cat([torch.zeros_like(dec_ids[:, :1]), dec_ids[:, :-1]], dim=1)
         h = self.dec_emb(shifted) + z.mean(dim=1, keepdim=True)
         return self.dec(h)
@@ -93,7 +86,7 @@ class FakeVAE(nn.Module):
             logits = self._logits(ids, z)[:, -1, :]
             nxt = logits.argmax(dim=-1, keepdim=True)
             ids = torch.cat([ids, nxt], dim=1)
-        return ids[:, 1:]  # drop the seed token
+        return ids[:, 1:]  # drop the start token
 
 
 def make_fake_vae(config: Config, vocab: int = FAKE_VOCAB) -> FakeVAE:
@@ -102,7 +95,7 @@ def make_fake_vae(config: Config, vocab: int = FAKE_VOCAB) -> FakeVAE:
 
 @pytest.fixture
 def tiny_config() -> Config:
-    """Minimal config with small dims for fast CPU tests."""
+    """Config with small dimensions for fast CPU tests."""
     return Config(
         seed=42,
         paths=PathConfig(),
@@ -147,21 +140,3 @@ def tiny_config() -> Config:
         quality_gate=QualityGateConfig(),
     )
 
-
-@pytest.fixture
-def dummy_tokenizer():
-    """Pretrained tokenizer with [NULL_ANS] special token added."""
-    tokenizer = AutoTokenizer.from_pretrained("bert-base-uncased")
-    tokenizer.add_special_tokens({"additional_special_tokens": ["[NULL_ANS]"]})
-    return tokenizer
-
-
-@pytest.fixture
-def small_batch():
-    """Small random batch (B=4) for shape tests."""
-    B, seq_len, dim = 4, 10, 16
-    return {
-        "input_ids": torch.randint(0, 1000, (B, seq_len)),
-        "attention_mask": torch.ones(B, seq_len, dtype=torch.long),
-        "latent": torch.randn(B, seq_len, dim),
-    }

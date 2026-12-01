@@ -1,8 +1,6 @@
-# Combo: Flan-T5 encoder + GPT-2 decoder.
-# Layer OVER base.yaml + default.yaml. Cheap (runs on any GPU). Exercises the
-# Flan-T5 encoder path (AutoModelForTextEncoding -> T5EncoderModel; d_model=768).
+# Flan-T5 encoder + GPT-2 decoder. Only the encoder stack of Flan-T5 is loaded.
 encoder:
-  model_name: google/flan-t5-base   # encoder-only stack is loaded automatically.
+  model_name: google/flan-t5-base
 decoder:
   model_name: gpt2
   kv_fanout_len: 50

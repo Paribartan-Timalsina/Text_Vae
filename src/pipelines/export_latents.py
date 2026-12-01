@@ -1,4 +1,4 @@
-"""Export precomputed latents from a trained VAE."""
+"""Encode SQuAD v2 with a trained VAE and save the latents to disk."""
 
 from __future__ import annotations
 
@@ -9,6 +9,11 @@ from typing import Optional
 import torch
 
 from src.config.schema import Config
+from src.data.loaders import create_squad_dataloaders
+from src.data.tokenization import create_tokenizer
+from src.models.vae.vae import SequenceVAE
+from src.pipelines.quality_gate import run_quality_gate
+from src.training.checkpoint import load_checkpoint
 
 logger = logging.getLogger(__name__)
 
@@ -18,58 +23,30 @@ def export_latents(
     vae_checkpoint_path: str,
     device: Optional[torch.device] = None,
 ) -> None:
-    """Encode the full SQuAD dataset with a frozen VAE and save latent files.
+    """Encode SQuAD v2 with a trained VAE and save the latents.
 
-    Encoding is deterministic (uses mu only, no sampling).
+    Each answer is encoded to its posterior mean. The model is rebuilt from
+    the configuration stored in the checkpoint; *config* only supplies the
+    output directory. The steps are:
 
-    Steps
-    -----
-    1. Load frozen VAE from checkpoint.
-    2. Encode train split, compute per-position per-dim normalisation stats.
-    3. Encode val split.
-    4. Run quality gate on the val split; raise RuntimeError if it fails.
-    5. Save ``latent_dataset_train.pt``, ``latent_dataset_val.pt``,
-       and ``normalization_stats.pt`` into ``config.paths.latent_dir``.
-
-    Parameters
-    ----------
-    config : Config
-    vae_checkpoint_path : str
-        Path to a ``.pt`` checkpoint (SequenceVAE) or a directory (LangVAE).
-    device : torch.device, optional
+    1. Encode the training and validation splits.
+    2. Standardise both with per-dimension statistics of the training split.
+    3. Write ``latent_dataset_train.pt``, ``latent_dataset_val.pt`` and
+       ``normalization_stats.pt`` to ``config.paths.latent_dir``.
+    4. Run the quality gate on the validation split and raise RuntimeError if
+       any check fails.
     """
     if device is None:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    _export_latents_sequence_vae(config, str(vae_checkpoint_path), device)
-
-
-# ============================================================= SequenceVAE path
-
-
-def _export_latents_sequence_vae(
-    config: Config,
-    vae_checkpoint_path: str,
-    device: torch.device,
-) -> None:
-    from src.models.vae.vae import SequenceVAE
-    from src.training.checkpoint import load_checkpoint
-    from src.config.schema import Config as CfgCls
-
     ckpt = load_checkpoint(vae_checkpoint_path)
-    saved_cfg = CfgCls.from_dict(ckpt["config"])
-
-    from src.data.tokenization import create_tokenizer
-    from src.data.loaders import create_squad_dataloaders
+    saved_cfg = Config.from_dict(ckpt["config"])
 
     tokenizer = create_tokenizer(saved_cfg.encoder.model_name)
-    vocab_size = len(tokenizer)
 
-    vae = SequenceVAE(saved_cfg, encoder_vocab_size=vocab_size).to(device)
-    # strict=False: the frozen pretrained backbones are reloaded from HF at
-    # construction, so the checkpoint only needs to supply the trained adapters
-    # (Perceiver pool, variational heads, latent projections, LoRA). Any frozen
-    # backbone keys present in the checkpoint are also accepted.
+    vae = SequenceVAE(saved_cfg, encoder_vocab_size=len(tokenizer)).to(device)
+    # The frozen backbones are loaded from the Hub, so the checkpoint does not
+    # have to cover every key.
     vae.load_state_dict(ckpt["model_state_dict"], strict=False)
     vae.eval()
 
@@ -113,9 +90,6 @@ def _export_latents_sequence_vae(
 
     _normalise_and_save(config, train_data, val_data)
 
-    # Quality gate uses SequenceVAE-specific logit format
-    from src.pipelines.quality_gate import run_quality_gate
-
     passed, report = run_quality_gate(vae, val_loader, saved_cfg, device)
     if not passed:
         failed = [k for k, v in report.items() if not v["passed"]]
@@ -123,27 +97,16 @@ def _export_latents_sequence_vae(
     logger.info("Quality gate passed.")
 
 
-# ================================================================ shared helpers
-
-
 def _normalise_and_save(config: Config, train_data: dict, val_data: dict) -> None:
-    """Compute normalisation stats from train, apply to both splits, save.
+    """Standardise both splits with training-set statistics and save them.
 
-    Handles both 2D (N, D) and 3D (N, K, D) latent tensors.
-    For 3D, computes stats across (N, K) samples, preserving (D,) shape for broadcasting.
+    Latents may be ``(N, D)`` or ``(N, K, D)``. The mean and standard deviation
+    are computed per latent dimension, pooling over examples and, for 3D
+    latents, over the K tokens.
     """
-    train_latents = train_data["latents_raw"]
-    # Handle both 2D and 3D shapes: always normalize across first axis (samples)
-    if train_latents.ndim == 3:
-        # (N, K, D) -> reshape to (N*K, D), compute stats, reshape back for broadcasting
-        N, K, D = train_latents.shape
-        train_flat = train_latents.view(N * K, D)
-        norm_mean = train_flat.mean(dim=0)  # (D,)
-        norm_std = train_flat.std(dim=0).clamp(min=1e-6)  # (D,)
-    else:
-        # (N, D) case
-        norm_mean = train_latents.mean(dim=0)  # (D,)
-        norm_std = train_latents.std(dim=0).clamp(min=1e-6)  # (D,)
+    train_flat = train_data["latents_raw"].flatten(0, -2)  # (N, D) or (N * K, D)
+    norm_mean = train_flat.mean(dim=0)  # (D,)
+    norm_std = train_flat.std(dim=0).clamp(min=1e-6)  # (D,)
     norm_stats = {"mean": norm_mean, "std": norm_std}
 
     def _normalize(data: dict) -> dict:

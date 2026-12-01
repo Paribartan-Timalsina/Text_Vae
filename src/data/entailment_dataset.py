@@ -1,16 +1,12 @@
-"""EntailmentBank explanatory-sentence dataset for VAE training.
+"""EntailmentBank explanatory sentences for VAE training.
 
-Follows the LangVAE paper (arXiv:2505.00004): the sentence VAE is trained to
-reconstruct individual *explanatory sentences* from EntailmentBank (the
-entailment-tree facts and intermediate conclusions), one sentence per example,
-deduplicated. There is no notion of an unanswerable / NULL example here, so
-``is_answerable`` is always True and the null-handling machinery
-(``null_loss_weight``, balanced sampler) is a no-op for this corpus.
+Following LangVAE (Carvalho et al., 2025), the VAE reconstructs individual
+explanatory sentences from EntailmentBank (Dalvi et al., 2021): the facts and
+intermediate conclusions of its entailment trees, one sentence per example,
+deduplicated.
 
-Source: the ``nguyen-brat/entailment_bank`` HF mirror, whose ``cot`` field holds
-the chain-of-thought explanatory sentences. We flatten ``cot`` across all rows
-into a single deduplicated sentence pool, matching the paper's "subset of all
-explanatory sentences" preprocessing.
+The sentences are read from the ``cot`` field of the
+``nguyen-brat/entailment_bank`` dataset on the HuggingFace Hub.
 """
 
 from __future__ import annotations
@@ -23,17 +19,15 @@ from transformers import PreTrainedTokenizerFast
 
 from src.data.squad_dataset import _tokenize_and_pad, make_decoder_target
 
-# HF mirror of EntailmentBank and the field holding explanatory sentences.
 _HF_NAME = "nguyen-brat/entailment_bank"
 _EXPLANATION_FIELD = "cot"
 
 
 def collect_explanatory_sentences() -> list[str]:
-    """Load EntailmentBank and return the deduplicated explanatory-sentence pool.
+    """Return the deduplicated explanatory sentences of EntailmentBank.
 
-    Flattens the ``cot`` (chain-of-thought) lists across every row into one list,
-    strips whitespace, drops empties, and deduplicates while preserving first-seen
-    order (deterministic — no shuffle here; the split is seeded downstream).
+    Sentences are stripped, empty ones are dropped, and duplicates are removed
+    while keeping first-seen order.
     """
     from datasets import load_dataset
 
@@ -51,24 +45,26 @@ def collect_explanatory_sentences() -> list[str]:
 
 
 class EntailmentBankDataset(Dataset):
-    """Wraps a list of explanatory sentences with on-the-fly tokenization.
+    """A list of sentences with on-the-fly tokenization.
 
-    Emits the SAME batch schema as :class:`SQuADDataset` so the existing collate,
-    training loop, and ``_validate`` work unchanged. The sentence is the
-    reconstruction target (``answer_ids``); ``context``/``question`` are filled
-    with the same sentence purely to satisfy the shared schema — the VAE only
-    consumes ``answer_ids``/``answer_mask``.
+    Items have the same keys as :class:`SQuADDataset` items so that both
+    corpora share one collate function and training loop. The sentence is the
+    reconstruction target (``answer_ids``). The context and question fields
+    are filled with the same sentence and are not used by the VAE.
 
     Parameters
     ----------
     sentences:
-        The explanatory-sentence pool (or a split of it).
+        The sentences of this split.
     tokenizer:
-        Tokenizer with ``[NULL_ANS]`` registered (shared with SQuAD path).
+        Encoder tokenizer.
     max_answer_len:
-        Max token length for the reconstructed sentence.
+        Maximum token length of the sentence.
     max_context_len, max_question_len:
-        Lengths for the (unused) context/question fields kept for schema parity.
+        Lengths of the placeholder context and question fields.
+    decoder_tokenizer, dec_max_answer_len:
+        When given, each item also carries the sentence tokenized in the
+        decoder's vocabulary (``dec_answer_ids``, ``dec_answer_mask``).
     """
 
     def __init__(
@@ -95,8 +91,6 @@ class EntailmentBankDataset(Dataset):
     def __getitem__(self, idx: int) -> dict[str, Any]:
         sentence = self.sentences[idx]
 
-        # Context/question are unused by the VAE but kept for schema parity with
-        # the SQuAD path (collate + balanced sampler expect these keys).
         context_ids, context_mask = _tokenize_and_pad(
             self.tokenizer, sentence, self.max_context_len
         )
@@ -104,8 +98,7 @@ class EntailmentBankDataset(Dataset):
             self.tokenizer, sentence, self.max_question_len
         )
 
-        # Reconstruction target. Mirror SQuADDataset: skip [CLS], append [SEP] as
-        # the end-of-sequence marker so the decoder learns where to stop.
+        # No [CLS]; a trailing [SEP] marks the end of the sentence.
         answer_ids, answer_mask = _tokenize_and_pad(
             self.tokenizer, sentence, self.max_answer_len, add_special_tokens=False
         )
@@ -123,7 +116,6 @@ class EntailmentBankDataset(Dataset):
             "question_mask": question_mask,
             "answer_ids": answer_ids,
             "answer_mask": answer_mask,
-            # EntailmentBank has no unanswerable examples.
             "is_answerable": torch.tensor(True, dtype=torch.bool),
             "answer_text": sentence,
             "all_answer_texts": [sentence],

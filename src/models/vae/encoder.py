@@ -1,13 +1,11 @@
-"""VAE encoder: a FROZEN pretrained transformer (e.g. BERT) + Perceiver-style
-query pool to a *sequence* of latent parameters.
+"""VAE encoder: a frozen pretrained transformer with a learned attention pool.
 
-This follows the LangVAE design (arXiv:2505.00004): the heavy language
-understanding is done by a frozen pretrained encoder, and only a small pooling
-head + variational projection are trained. The encoder emits
-``num_latent_tokens`` query-pooled vectors of shape ``(B, K, latent_dim)`` via
-Perceiver-style cross-attention from K learnable queries onto the frozen
-encoder's hidden states — the "sequence latent" that preserves sub-segment
-structure for a downstream diffusion denoiser (vs LangVAE's single vector).
+A frozen backbone (BERT, Flan-T5) produces token-level hidden states. K
+learnable queries cross-attend to those states, in the style of the Perceiver
+(Jaegle et al., 2021), and each pooled query is projected to the mean and
+log-variance of one latent token. The posterior parameters therefore have
+shape ``(B, K, latent_dim)``. Only the pooling and projection layers are
+trained.
 """
 
 from __future__ import annotations
@@ -15,31 +13,29 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
-from src.utils.pretrained_embeddings import load_pretrained_encoder_model
+from src.utils.pretrained import load_pretrained_encoder_model
 
 
 class VAEEncoder(nn.Module):
-    """Frozen pretrained backbone + Perceiver query pool → ``(μ, log_var)``.
+    """Frozen backbone followed by a query-based attention pool.
 
     Parameters
     ----------
     model_name : str
-        HuggingFace ``AutoModel`` id (e.g. ``"bert-base-uncased"``).
+        HuggingFace model id, e.g. ``"bert-base-cased"``.
     latent_dim : int
-        Per-token latent dimensionality.
+        Dimensionality of each latent token.
     num_latent_tokens : int
-        Number of Perceiver query tokens K (latent sequence length).
+        Number of learnable queries K, i.e. latent tokens per sentence.
     num_heads : int
-        Attention heads for the cross-attention pool.
+        Attention heads in the cross-attention pool.
     dropout : float
-        Dropout for the cross-attention pool.
+        Dropout in the cross-attention pool.
     vocab_size : int
-        Encoder-tokenizer vocab size (``len(tokenizer)``) — the backbone's input
-        embeddings are resized to this so added special tokens like
-        ``[NULL_ANS]`` are in range.
+        Size of the encoder tokenizer. The backbone's input embeddings are
+        resized to it so that added special tokens are in range.
     unfreeze_top_n : int
-        Number of top backbone encoder layers to leave trainable (0 = fully
-        frozen, the default / LangVAE setting).
+        Number of top backbone layers left trainable (0 keeps it frozen).
     """
 
     def __init__(
@@ -55,22 +51,18 @@ class VAEEncoder(nn.Module):
         super().__init__()
         self.num_latent_tokens = num_latent_tokens
 
-        # --- Frozen pretrained backbone ---
         self.backbone = load_pretrained_encoder_model(model_name, freeze=True)
-        # Cover special tokens added to the tokenizer (e.g. [NULL_ANS]).
         if self.backbone.get_input_embeddings().weight.size(0) != vocab_size:
             self.backbone.resize_token_embeddings(vocab_size)
-            self.backbone.requires_grad_(False)  # re-freeze any new rows
-        # BERT-family configs expose ``hidden_size``; T5-family (Flan-T5) use
-        # ``d_model``. Support both so the encoder backbone is swappable.
+            # Resizing creates new trainable rows; freeze them again.
+            self.backbone.requires_grad_(False)
+        # BERT-style configs call the width hidden_size, T5-style ones d_model.
         cfg = self.backbone.config
         hidden = getattr(cfg, "hidden_size", None) or cfg.d_model
 
-        # Optionally unfreeze the top-N transformer layers of the backbone.
         if unfreeze_top_n > 0:
             self._unfreeze_top_layers(unfreeze_top_n)
 
-        # --- Perceiver-style latent queries (trained) ---
         self.latent_queries = nn.Parameter(
             torch.randn(1, num_latent_tokens, hidden) * 0.02
         )
@@ -83,13 +75,12 @@ class VAEEncoder(nn.Module):
         self.cross_attn_norm_q = nn.LayerNorm(hidden)
         self.cross_attn_norm_kv = nn.LayerNorm(hidden)
 
-        # --- Variational projection (trained) ---
         self.proj = nn.Linear(hidden, latent_dim)
         self.mu_head = nn.Linear(latent_dim, latent_dim)
         self.logvar_head = nn.Linear(latent_dim, latent_dim)
 
     def _unfreeze_top_layers(self, n: int) -> None:
-        """Set ``requires_grad=True`` on the top *n* backbone encoder layers."""
+        """Make the top *n* backbone layers trainable."""
         enc = getattr(self.backbone, "encoder", None)
         layers = getattr(enc, "layer", None) if enc is not None else None
         if layers is None:
@@ -103,29 +94,29 @@ class VAEEncoder(nn.Module):
         token_ids: torch.Tensor,
         mask: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Encode tokens to a sequence of latent parameters.
+        """Encode a batch of token ids to posterior parameters.
 
         Parameters
         ----------
         token_ids : Tensor (B, L)
-        mask : Tensor (B, L)  — 1 for real tokens, 0 for padding.
+        mask : Tensor (B, L)
+            1 for real tokens, 0 for padding.
 
         Returns
         -------
-        (μ, log_var) each of shape (B, K, latent_dim)
+        (mu, log_var), each of shape ``(B, K, latent_dim)``.
         """
         B = token_ids.size(0)
-        pad_mask = mask == 0  # True = ignore
+        pad_mask = mask == 0
 
         out = self.backbone(input_ids=token_ids, attention_mask=mask.long())
         hidden = out.last_hidden_state  # (B, L, H)
 
-        # Cross-attend K queries to the frozen encoder output.
         queries = self.latent_queries.expand(B, -1, -1)  # (B, K, H)
         q = self.cross_attn_norm_q(queries)
         kv = self.cross_attn_norm_kv(hidden)
         pooled, _ = self.cross_attn(q, kv, kv, key_padding_mask=pad_mask)
-        pooled = queries + pooled  # residual so init cross-attn doesn't zero out
+        pooled = queries + pooled
 
         h = self.proj(pooled)  # (B, K, latent_dim)
         mu = self.mu_head(h)

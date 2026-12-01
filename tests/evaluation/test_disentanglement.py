@@ -1,9 +1,9 @@
-"""Tests for the disentanglement metrics (LangSpace port).
+"""Tests for the disentanglement metrics.
 
-Strategy: build synthetic data whose latent dims are EITHER aligned to the
-generative factors (each factor encoded in its own dim) OR random. Aligned must
-score clearly higher than random for z-diff and informativeness; all metrics must
-return finite values in [0, 1]. Also unit-tests the factor-bucketing logic.
+The metric tests use synthetic latents that either encode each generative
+factor in its own dimension or are pure noise. The aligned latents should
+score clearly higher on z-diff and informativeness, and every metric should
+return finite values in [0, 1]. The factor bucketing is tested separately.
 """
 
 from __future__ import annotations
@@ -23,19 +23,19 @@ from src.evaluation.disentanglement import (
     compute_disentanglement,
 )
 
-# Three single-role factors; the VALUE is encoded by repeating the role (v+1)×,
-# so each factor has 3 distinct role-pattern values.
+# Three factors with one role each. A factor takes value v when its role occurs
+# v + 1 times in the sentence, so each factor has three values.
 _FACTOR_ROLE = {"argument": "ARG1", "verb": "V", "time": "ARGM-TMP"}
 _FACTORS = list(_FACTOR_ROLE.keys())
 _N_VALUES = 3
 
 
 def _make_synthetic(n: int, aligned: bool, seed: int = 0):
-    """Return (sentences_srl, Z, value_table).
+    """Return ``(sentences_srl, Z, value_table)`` for *n* synthetic sentences.
 
-    ``value_table[s]`` = list of value ids (one per factor). If ``aligned``, dim
-    ``f`` of Z encodes factor ``f``'s value (so it is recoverable); else Z is pure
-    noise. Extra noise dims pad Z to D=16.
+    ``value_table[s]`` holds the value of each factor for sentence ``s``. If
+    *aligned*, dimension ``f`` of ``Z`` encodes the value of factor ``f``;
+    otherwise ``Z`` is noise. ``Z`` has 16 dimensions.
     """
     rng = random.Random(seed)
     g = torch.Generator().manual_seed(seed)
@@ -56,7 +56,6 @@ def _make_synthetic(n: int, aligned: bool, seed: int = 0):
     return sentences_srl, torch.stack(Z), value_table
 
 
-# --- token role reduction --------------------------------------------------
 def test_token_srl_role_strips_bio():
     assert token_srl_role(["B-ARG1"]) == "ARG1"
     assert token_srl_role(["I-ARG2"]) == "ARG2"
@@ -67,9 +66,8 @@ def test_token_srl_role_strips_bio():
     assert token_srl_role("B-ARG0") == "ARG0"
 
 
-# --- factor bucketing ------------------------------------------------------
 def test_build_factor_buckets_groups_by_pattern():
-    # two sentences with one ARG1, one with two ARG1 → two distinct "argument"
+    # two sentences with one ARG1, one with two ARG1 -> two distinct "argument"
     # values; verb present in all three.
     srl = [
         ["ARG1", "V"],
@@ -98,7 +96,6 @@ def test_attach_representations_aligns_rows():
             assert torch.equal(b.representation_space[ai][vj][k], Z[sent_idx])
 
 
-# --- metric values: aligned >> random -------------------------------------
 def test_aligned_beats_random_z_diff_and_informativeness():
     srl_a, Z_a, _ = _make_synthetic(600, aligned=True, seed=1)
     srl_r, Z_r, _ = _make_synthetic(600, aligned=False, seed=2)

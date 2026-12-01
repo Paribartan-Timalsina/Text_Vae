@@ -1,7 +1,7 @@
-"""Tests for VAEDecoder latent injection — prefix and per-layer KV (deep_inject).
+"""Tests for latent injection in VAEDecoder: prefix and per-layer key/value memory.
 
-Uses a tiny randomly-initialized GPT-2 (monkeypatched ``from_pretrained``) so the
-suite runs offline with no model downloads.
+``from_pretrained`` is patched to return a small randomly initialised GPT-2,
+so no model is downloaded.
 """
 
 import pytest
@@ -22,7 +22,7 @@ B, L = 3, 7
 
 @pytest.fixture(autouse=True)
 def tiny_lm(monkeypatch):
-    """Replace the pretrained-LM download with a tiny random GPT-2."""
+    """Patch ``from_pretrained`` to return a small random GPT-2."""
 
     def fake_from_pretrained(name, *args, **kwargs):
         cfg = GPT2Config(
@@ -81,7 +81,7 @@ def test_kv_proj_built_only_when_deep_inject():
     assert make_decoder(False).kv_proj is None
     dec = make_decoder(True)
     assert dec.kv_proj is not None
-    # One key + one value vector per layer per latent token.
+    # One key and one value vector per layer for each latent token.
     assert dec.kv_proj.out_features == N_LAYER * 2 * HIDDEN
 
 
@@ -95,14 +95,13 @@ def test_gradient_flows_to_kv_proj():
 
 
 def test_deep_inject_changes_logits():
-    """The KV memory must actually reach the attention computation."""
+    """The key/value memory affects the decoder's output."""
     dec = make_decoder(True).eval()
     z, ids, mask = make_batch()
     with torch.no_grad():
         logits = dec(ids, z, mask)
-        # Zero the projection → memory slots become zero vectors → different
-        # attention output. If past_key_values were silently dropped, logits
-        # would be identical.
+        # Zeroing the projection changes the memory, so the logits must
+        # change unless past_key_values is being ignored.
         dec.kv_proj.weight.zero_()
         dec.kv_proj.bias.zero_()
         logits_zeroed = dec(ids, z, mask)
@@ -111,13 +110,12 @@ def test_deep_inject_changes_logits():
 
 @pytest.mark.parametrize("deep_inject", [False, True])
 def test_forward_generate_first_token_parity(deep_inject):
-    """Teacher-forced position 0 and generate() step 0 see identical inputs, so
-    greedy generation's first token must equal the argmax of forward's first
-    logit slice."""
+    """The first greedily generated token equals the argmax of the first
+    teacher-forced logit, since both see the same inputs."""
     dec = make_decoder(deep_inject).eval()
     z, ids, mask = make_batch()
     with torch.no_grad():
-        fwd_logits = dec(ids, z, mask)  # (B, L, V); position 0 predicts token 0
+        fwd_logits = dec(ids, z, mask)  # (B, L, V)
         gen = dec.generate(z, max_len=1, strategy="greedy")  # (B, 1)
     assert torch.equal(fwd_logits[:, 0, :].argmax(dim=-1), gen[:, 0])
 
@@ -131,6 +129,6 @@ def test_generate_respects_eos():
     for row in out:
         hits = (row == eos).nonzero()
         if len(hits) > 0:
-            # Everything after the first EOS is EOS padding.
+            # Everything after the first EOS is EOS.
             first = hits[0].item()
             assert (row[first:] == eos).all()

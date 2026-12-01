@@ -1,13 +1,19 @@
-"""VAE decoder: a FROZEN pretrained causal LM with latent prefix injection.
+"""VAE decoder: a frozen pretrained causal LM conditioned on the latent.
 
-Replaces the old from-scratch transformer (which could not produce fluent text
-on a small corpus). Following LangVAE (arXiv:2505.00004), the generator is a
-pretrained ``AutoModelForCausalLM`` (e.g. GPT-2) whose weights are FROZEN — only
-the latent-injection projections (and optional LoRA adapters) are trained. The
-latent ``z`` (a sequence of ``num_latent_tokens`` vectors) is projected into K
-soft-prompt prefix embeddings prepended to the decoder input, and (optionally) a
-K-pooled context vector is added to every token embedding so ``z`` is reachable
-at every step and cannot be bypassed.
+The generator is a pretrained ``AutoModelForCausalLM`` (GPT-2, OPT, Qwen,
+Llama, Mistral) with frozen weights, following LangVAE (Carvalho et al., 2025).
+Only the projections that inject the latent are trained, plus optional LoRA
+adapters. The latent ``z`` of shape ``(B, K, latent_dim)`` can reach the
+decoder through three routes:
+
+* a soft-prompt prefix of K embeddings prepended to the input (always on);
+* a pooled context vector added to every input token embedding
+  (``latent_pos_inject``);
+* per-layer key/value memory passed as ``past_key_values`` (``deep_inject``),
+  optionally fanned out to M slots per layer (``kv_fanout_len``).
+
+For decoders with rotary position embeddings the fan-out can instead be sent
+through M extra prefix embeddings (``fanout_mode="prefix"``).
 """
 
 from __future__ import annotations
@@ -23,28 +29,26 @@ logger = logging.getLogger(__name__)
 
 
 def _lora_target_modules(model_name: str) -> list[str]:
-    """Reasonable default LoRA target modules per decoder family."""
+    """Default LoRA target modules for a decoder family."""
     name = model_name.lower()
     if "gpt2" in name or "gpt-2" in name:
-        # Attention QKV + output proj + MLP (c_proj matches both attn.c_proj
-        # and mlp.c_proj). Wider coverage than attention-only so the decoder
-        # has enough trainable capacity to integrate the injected latent.
+        # c_proj matches both the attention and the MLP output projection.
         return ["c_attn", "c_proj", "c_fc"]
-    # Llama/Qwen/Mistral-style projection names.
     return ["q_proj", "v_proj"]
 
 
-def _rotate_half(x: "torch.Tensor") -> "torch.Tensor":
-    """Rotate the last dim by half (RoPE convention, matches transformers)."""
+def _rotate_half(x: torch.Tensor) -> torch.Tensor:
+    """Map ``(x1, x2)`` to ``(-x2, x1)`` on the last dimension, as in RoPE."""
     half = x.shape[-1] // 2
     x1, x2 = x[..., :half], x[..., half:]
     return torch.cat([-x2, x1], dim=-1)
 
 
 def _find_rotary_emb(module: nn.Module):
-    """Recursively find the first ``rotary_emb`` submodule (works through the
-    PEFT/LoRA wrapper; all layers share one rotary in modern transformers).
-    Returns None if not found."""
+    """Return the first ``rotary_emb`` submodule of *module*, or None.
+
+    The search is recursive so it also works through a PEFT wrapper.
+    """
     rot = getattr(module, "rotary_emb", None)
     if rot is not None:
         return rot
@@ -56,12 +60,11 @@ def _find_rotary_emb(module: nn.Module):
 
 
 def _decoder_uses_rope(cfg) -> bool:
-    """True if the decoder uses rotary position embeddings (RoPE).
+    """Whether the decoder uses rotary position embeddings (RoPE).
 
-    RoPE decoders (Llama/Qwen/Mistral/…) rotate keys and queries by position, so
-    raw un-rotated KV injected via ``past_key_values`` is misaligned with the
-    rotated queries and the latent becomes unreadable. Such decoders need the
-    prefix-fan-out path instead. GPT-2 (absolute positions) returns False.
+    RoPE rotates keys and queries by their position inside attention. Keys
+    injected through ``past_key_values`` skip that step, so they have to be
+    rotated explicitly or routed through the input prefix instead.
     """
     if getattr(cfg, "rope_theta", None) is not None:
         return True
@@ -75,11 +78,11 @@ def _decoder_uses_rope(cfg) -> bool:
 
 
 def _build_cache(layers: tuple) -> object:
-    """Wrap legacy ``((k, v), ...)`` layers in a ``Cache`` object when the
-    installed transformers requires it; fall back to the raw tuple.
+    """Wrap ``((key, value), ...)`` layers in a ``DynamicCache`` when the
+    installed transformers version provides one.
 
-    Filled via ``update`` rather than ``from_legacy_cache``, which was removed
-    in transformers 5.x (and GPT-2 there rejects raw tuples).
+    The cache is filled with ``update`` because ``from_legacy_cache`` does not
+    exist in transformers 5.x.
     """
     try:
         from transformers import DynamicCache
@@ -92,11 +95,10 @@ def _build_cache(layers: tuple) -> object:
 
 
 class VAEDecoder(nn.Module):
-    """Frozen causal-LM decoder with K-token latent prefix injection.
+    """Frozen causal LM that reconstructs text from the latent ``z``.
 
-    Output of :meth:`forward` is logits ``(B, L, vocab_size)`` over the decoder
-    tokenizer's vocabulary (the pretrained LM head produces them directly — no
-    separate output projection).
+    :meth:`forward` returns logits ``(B, L, vocab_size)`` over the decoder
+    tokenizer's vocabulary, produced by the pretrained LM head.
     """
 
     def __init__(
@@ -122,12 +124,10 @@ class VAEDecoder(nn.Module):
         self.max_answer_len = max_answer_len
         self.latent_pos_inject = latent_pos_inject
 
-        # Compute dtype for the LM (and the dtype the injected latent tensors are
-        # cast to). bfloat16/float16 keep large decoders (Mistral/Llama) in memory;
-        # the trained heads stay fp32 and are cast at injection time.
+        # The injection layers stay in float32; their outputs are cast to the
+        # decoder's dtype when they are injected.
         self.compute_dtype = getattr(torch, torch_dtype)
 
-        # --- Frozen pretrained causal LM (optionally 4-bit / reduced precision) ---
         load_kwargs: dict = {"torch_dtype": self.compute_dtype}
         if device_map is not None:
             load_kwargs["device_map"] = device_map
@@ -165,52 +165,33 @@ class VAEDecoder(nn.Module):
         cfg = lm.config
         self.hidden = cfg.hidden_size
         self.vocab_size = cfg.vocab_size
-        # INPUT-embedding dim — usually == hidden, but a few models differ (e.g.
-        # OPT-350m: token embeddings are 512, projected up to hidden=1024). The
-        # input-layer injections (prefix/context/mask) must match the embedding the
-        # decoder consumes as `inputs_embeds`; the KV injection uses `hidden`.
+        # The input embedding width can differ from the hidden size (OPT-350m
+        # embeds at 512 and projects to 1024). Prefix, context and mask
+        # embeddings live at the embedding width; key/value memory uses the
+        # hidden size.
         self.embed_dim = self._input_embeddings().weight.shape[1]
 
-        # --- Trained latent-injection layers ---
-        # K latent vectors → K prefix embeddings at the input-embedding size.
         self.latent_proj = nn.Linear(latent_dim, self.embed_dim)
-        # Learnable positional embedding distinguishing the K prefix slots.
         self.prefix_pos_embed = nn.Parameter(
             torch.randn(1, num_latent_tokens, self.embed_dim) * 0.02
         )
-        # Learned "blank" embedding used to replace word-dropped INPUT tokens
-        # (cleaner than random vocab ids: a neutral mask, not misleading noise).
-        # At high word_dropout this makes teacher forcing behave like a masked
-        # autoencoder so the decoder must reconstruct from z.
+        # Learned embedding that stands in for input tokens removed by word
+        # dropout.
         self.mask_embed = nn.Parameter(torch.randn(1, 1, self.embed_dim) * 0.02)
-        # Per-position injection: a single K-pooled context vector added to
-        # every token embedding so z is reachable at each decode step.
         if latent_pos_inject:
             self.latent_context_proj = nn.Linear(latent_dim, self.embed_dim)
         else:
             self.latent_context_proj = None
 
-        # Deep injection (Optimus / LangVAE style): fan the latent into extra
-        # read-points the decoder attends to. Two routes, chosen by fanout_mode:
-        #   * "kv"     — raw per-layer key/value memory via past_key_values.
-        #                Correct for ABSOLUTE-position decoders (GPT-2).
-        #   * "prefix" — the fan-out is projected into soft-prompt PREFIX
-        #                embeddings prepended to the input, so the decoder applies
-        #                its OWN (rotary) position encoding to them. Required for
-        #                ROTARY (RoPE) decoders, where raw un-rotated injected KV
-        #                is misaligned with the rotated queries → latent unreadable.
-        #   * "auto"   — "prefix" if the decoder uses RoPE, else "kv".
         resolved_mode = fanout_mode
         if fanout_mode == "auto":
             resolved_mode = "prefix" if _decoder_uses_rope(cfg) else "kv"
         elif fanout_mode not in ("kv", "prefix"):
             raise ValueError(f"fanout_mode must be auto/kv/prefix; got {fanout_mode!r}")
 
-        # RoPE + kv mode: the injected keys must be rotated to their cache
-        # positions to align with the decoder's rotated queries (raw un-rotated
-        # keys are unreadable under RoPE). Fetch the model's own rotary module
-        # (handles rope_scaling correctly); if it can't be found, fall back to the
-        # safe prefix path. Stored in a list so nn.Module doesn't re-register it.
+        # Key/value memory on a RoPE decoder needs the model's own rotary module
+        # to rotate the injected keys. It is kept in a plain list so that it is
+        # not registered a second time as a submodule.
         self.rope_kv = False
         self._rotary_emb: list = []
         if resolved_mode == "kv" and _decoder_uses_rope(cfg):
@@ -221,15 +202,13 @@ class VAEDecoder(nn.Module):
                 logger.info("RoPE-aware KV fan-out enabled for %s", model_name)
             else:
                 logger.warning(
-                    "RoPE decoder %s: rotary_emb not found; falling back to prefix "
-                    "fan-out (KV injection would be unreadable).", model_name,
+                    "No rotary_emb module found in %s; using prefix fan-out instead.",
+                    model_name,
                 )
                 resolved_mode = "prefix"
 
         self.kv_fanout = deep_inject and kv_fanout_len > 0 and resolved_mode == "kv"
         self.prefix_fanout = deep_inject and kv_fanout_len > 0 and resolved_mode == "prefix"
-        # KV memory length (only meaningful in kv mode); prefix length includes
-        # the K latent tokens plus (in prefix mode) the M fan-out tokens.
         self.kv_mem_len = kv_fanout_len if self.kv_fanout else num_latent_tokens
         self.fanout_prefix_len = kv_fanout_len if self.prefix_fanout else 0
         self.prefix_len = num_latent_tokens + self.fanout_prefix_len
@@ -240,16 +219,12 @@ class VAEDecoder(nn.Module):
         self.fanout_dropout = None
 
         if self.prefix_fanout:
-            # RoPE-safe fan-out: pool z → M prefix embeddings (M×embed_dim — tiny).
             self.fanout_prefix_proj = nn.Linear(latent_dim, kv_fanout_len * self.embed_dim)
             self.fanout_dropout = nn.Dropout(0.1)
             logger.info(
-                "Fan-out via PREFIX (%d soft-prompt tokens) for RoPE decoder %s",
-                kv_fanout_len, model_name,
+                "Prefix fan-out: %d soft-prompt tokens for %s", kv_fanout_len, model_name,
             )
         elif deep_inject:
-            # KV-mode: per-layer key/value memory. Fan-out (kv_fanout_len>0) →
-            # one pooled latent → kv_mem_len KV slots/layer; else per-token (1/token).
             self.n_layer = getattr(cfg, "n_layer", None) or cfg.num_hidden_layers
             n_head = getattr(cfg, "n_head", None) or cfg.num_attention_heads
             n_kv_head = getattr(cfg, "num_key_value_heads", None) or n_head
@@ -265,87 +240,83 @@ class VAEDecoder(nn.Module):
             kv_params = self.kv_proj.weight.numel()
             if kv_params > 1_500_000_000:
                 logger.warning(
-                    "kv_proj has %.1fB params (kv_fanout_len=%d on %s). That is very "
-                    "large — consider lowering decoder.kv_fanout_len.",
+                    "kv_proj has %.1fB parameters (kv_fanout_len=%d on %s); "
+                    "consider lowering decoder.kv_fanout_len.",
                     kv_params / 1e9, self.kv_mem_len, model_name,
                 )
             else:
-                logger.info("kv_proj: %.0fM params (kv_fanout_len=%d)", kv_params / 1e6, self.kv_mem_len)
+                logger.info(
+                    "kv_proj: %.0fM parameters (kv_fanout_len=%d)",
+                    kv_params / 1e6, self.kv_mem_len,
+                )
 
-    # ------------------------------------------------------------------
     def _input_embeddings(self) -> nn.Module:
         return self.lm.get_input_embeddings()
 
     def _prefix(self, z: torch.Tensor) -> torch.Tensor:
-        """``(B, K, latent_dim)`` → ``(B, prefix_len, hidden)`` prefix embeddings.
+        """Project ``z`` to prefix embeddings ``(B, prefix_len, embed_dim)``.
 
-        Always emits the K latent soft-prompt tokens. In prefix-fan-out mode it
-        additionally fans the pooled latent into ``fanout_prefix_len`` extra
-        soft-prompt tokens (RoPE-safe: real input positions the decoder rotates
-        itself), so ``prefix_len = K + fanout_prefix_len``.
+        The prefix holds the K latent tokens, followed in prefix fan-out mode
+        by ``fanout_prefix_len`` embeddings expanded from the pooled latent.
         """
         if z.dim() != 3 or z.size(1) != self.num_latent_tokens:
             raise ValueError(
                 f"Decoder expects z of shape (B, {self.num_latent_tokens}, latent_dim); "
                 f"got {tuple(z.shape)}"
             )
-        prefix = self.latent_proj(z) + self.prefix_pos_embed  # (B, K, H)
+        prefix = self.latent_proj(z) + self.prefix_pos_embed  # (B, K, E)
         if self.prefix_fanout:
             pooled = z.mean(dim=1)  # (B, latent_dim)
-            fan = self.fanout_dropout(self.fanout_prefix_proj(pooled))  # (B, M*embed_dim)
-            fan = fan.view(z.size(0), self.fanout_prefix_len, self.embed_dim)  # (B, M, embed_dim)
-            prefix = torch.cat([prefix, fan], dim=1)  # (B, K+M, H)
-        return prefix.to(self.compute_dtype)  # match the (possibly bf16) LM
+            fan = self.fanout_dropout(self.fanout_prefix_proj(pooled))
+            fan = fan.view(z.size(0), self.fanout_prefix_len, self.embed_dim)
+            prefix = torch.cat([prefix, fan], dim=1)  # (B, K + M, E)
+        return prefix.to(self.compute_dtype)
 
     def _context(self, z: torch.Tensor) -> torch.Tensor | None:
+        """Pooled latent projected to the embedding width, ``(B, 1, embed_dim)``."""
         if self.latent_context_proj is None:
             return None
-        ctx = self.latent_context_proj(z.mean(dim=1, keepdim=True))  # (B, 1, H)
+        ctx = self.latent_context_proj(z.mean(dim=1, keepdim=True))
         return ctx.to(self.compute_dtype)
 
     def _past_kv(self, z: torch.Tensor) -> object | None:
-        """``(B, K, latent_dim)`` → per-layer K-slot key/value memory.
+        """Project ``z`` to per-layer key/value memory.
 
-        Returns a fresh cache each call (``Cache.update`` mutates, so it cannot
-        be reused across forward passes), or ``None`` when deep injection is off.
+        Returns None when key/value injection is disabled. A new cache is built
+        on every call because the decoder appends to it in place.
         """
         if self.kv_proj is None:
             return None
         B, K, _ = z.shape
         if self.kv_fanout:
-            # Pool the latent to a SINGLE vector and fan it into M=kv_mem_len KV
-            # slots per layer (LangVAE-style). At K=1 the mean is just the vector.
             M = self.kv_mem_len
             pooled = z.mean(dim=1)  # (B, latent_dim)
-            kv = self.kv_dropout(self.kv_proj(pooled))  # (B, n_layer*2*n_kv_head*M*hd)
+            kv = self.kv_dropout(self.kv_proj(pooled))
             kv = kv.view(B, self.n_layer, 2, self.n_kv_head, M, self.kv_head_dim)
             kv = kv.permute(1, 2, 0, 3, 4, 5)  # (n_layer, 2, B, n_kv_head, M, hd)
         else:
-            kv = self.kv_proj(z)  # (B, K, n_layer * 2 * n_kv_head * head_dim)
+            kv = self.kv_proj(z)
             kv = kv.view(B, K, self.n_layer, 2, self.n_kv_head, self.kv_head_dim)
             kv = kv.permute(2, 3, 0, 4, 1, 5)  # (n_layer, 2, B, n_kv_head, K, hd)
-        kv = kv.to(self.compute_dtype)  # match the (possibly bf16) LM attention
+        kv = kv.to(self.compute_dtype)
         if self.rope_kv:
-            # RoPE decoders rotate keys/queries by position. Our injected keys are
-            # raw; rotate them to their cache positions 0..M-1 (the decoder auto-
-            # positions the real tokens at M..) so they align with the rotated
-            # queries. Only KEYS are rotated (RoPE never touches values). cos/sin
-            # come from the model's own rotary module (handles rope_scaling).
-            Mlen = kv.shape[4]
-            pos = torch.arange(Mlen, device=kv.device).unsqueeze(0)  # (1, M)
+            # The memory occupies cache positions 0..M-1 and the real tokens
+            # follow from position M. Rotate the keys to those positions so
+            # they line up with the rotated queries. RoPE leaves values as-is.
+            mem_len = kv.shape[4]
+            pos = torch.arange(mem_len, device=kv.device).unsqueeze(0)  # (1, M)
             cos, sin = self._rotary_emb[0](kv, pos)  # (1, M, head_dim)
-            cos = cos[0].to(kv.dtype)  # (M, head_dim) — broadcasts over layer/B/head
+            cos = cos[0].to(kv.dtype)
             sin = sin[0].to(kv.dtype)
-            keys = kv[:, 0]  # (n_layer, B, n_kv_head, M, head_dim)
+            keys = kv[:, 0]  # (n_layer, B, n_kv_head, M, hd)
             keys = keys * cos + _rotate_half(keys) * sin
-            kv = torch.stack([keys, kv[:, 1]], dim=1)  # rebuild (n_layer, 2, ...)
+            kv = torch.stack([keys, kv[:, 1]], dim=1)
         layers = tuple(
             (kv[layer][0].contiguous(), kv[layer][1].contiguous())
             for layer in range(self.n_layer)
         )
         return _build_cache(layers)
 
-    # ------------------------------------------------------------------ training
     def forward(
         self,
         token_ids: torch.Tensor,
@@ -354,27 +325,22 @@ class VAEDecoder(nn.Module):
         word_dropout: float = 0.0,
         mask_token_id: int | None = None,
     ) -> torch.Tensor:
-        """Teacher-forced decode → logits ``(B, L, vocab_size)``.
+        """Teacher-forced decoding. Returns logits ``(B, L, vocab_size)``.
 
-        The K latent prefix is prepended to the L target-token embeddings; the
-        causal LM predicts each token from the prefix + previous tokens. Logits
-        are sliced so position ``i`` of the output predicts ``token_ids[:, i]``.
+        The prefix is prepended to the embeddings of ``token_ids`` and the
+        output is sliced so that position ``i`` predicts ``token_ids[:, i]``.
 
-        ``word_dropout`` optionally replaces a random subset of *input* tokens
-        with a **random vocab id** (Bowman et al. 2016) to discourage latent
-        bypass; targets are unchanged. A random token (not a fixed mask id) is
-        used because GPT-2 BPE has no ``[MASK]`` and ``eos`` would mislead the
-        decoder into stopping. At ``word_dropout=1.0`` (the z-forcing pass) the
-        entire input becomes noise, so the decoder must reconstruct from the
-        z-prefix alone. ``mask_token_id`` is kept only as the on/off gate.
+        During training, each real input token is replaced by the learned mask
+        embedding with probability ``word_dropout`` (Bowman et al., 2016). The
+        targets are unchanged. At ``word_dropout=1.0`` the decoder sees no gold
+        tokens and has to reconstruct the sentence from ``z``. Word dropout is
+        only applied when ``mask_token_id`` is given.
         """
         B, L = token_ids.shape
-        P = self.prefix_len  # K (kv mode) or K + fan-out tokens (prefix mode)
+        P = self.prefix_len
 
-        tok_emb = self._input_embeddings()(token_ids)  # (B, L, H)
+        tok_emb = self._input_embeddings()(token_ids)  # (B, L, E)
         if self.training and word_dropout > 0.0 and mask_token_id is not None:
-            # Blank a fraction of real input tokens with a LEARNED mask embedding
-            # (not random vocab ids) so the decoder must reconstruct from z.
             real = mask > 0
             drop = (torch.rand_like(token_ids, dtype=torch.float) < word_dropout) & real
             tok_emb = torch.where(
@@ -384,16 +350,16 @@ class VAEDecoder(nn.Module):
         if ctx is not None:
             tok_emb = tok_emb + ctx
 
-        prefix = self._prefix(z)  # (B, P, H)
-        inputs_embeds = torch.cat([prefix, tok_emb], dim=1)  # (B, P+L, H)
+        prefix = self._prefix(z)
+        inputs_embeds = torch.cat([prefix, tok_emb], dim=1)  # (B, P + L, E)
 
         attn = torch.cat(
             [torch.ones(B, P, dtype=mask.dtype, device=mask.device), mask], dim=1
         )
-        past = self._past_kv(z)  # None in prefix-fan-out mode
+        past = self._past_kv(z)
         if past is not None:
-            # kv_mem_len extra always-visible memory slots per layer (= K for
-            # per-token injection, = kv_fanout_len for KV fan-out); extend the mask.
+            # The memory slots sit in front of the sequence and are always
+            # visible.
             M = self.kv_mem_len
             attn = torch.cat(
                 [torch.ones(B, M, dtype=mask.dtype, device=mask.device), attn], dim=1
@@ -404,12 +370,10 @@ class VAEDecoder(nn.Module):
             past_key_values=past,
             use_cache=past is not None,
         )
-        logits = out.logits  # (B, P+L, V)
-        # Position P-1 (last prefix token) predicts token 0; position P+i-1
-        # predicts token i. Slice the L positions that predict tokens 0..L-1.
-        return logits[:, P - 1 : P - 1 + L, :]
+        # The last prefix position predicts token 0, so the L predictions start
+        # at index P - 1.
+        return out.logits[:, P - 1 : P - 1 + L, :]
 
-    # ------------------------------------------------------------- generation
     @torch.no_grad()
     def generate(
         self,
@@ -420,36 +384,31 @@ class VAEDecoder(nn.Module):
         top_p: float = 0.9,
         eos_token_id: int | None = None,
     ) -> torch.Tensor:
-        """Autoregressively generate token ids from latent *z*.
+        """Autoregressively generate ``(B, max_len)`` token ids from ``z``.
 
-        Recomputes ``[prefix | generated-so-far]`` each step (no KV-cache
-        threading) so it is robust across transformers versions. At step 0 the
-        input is just the ``prefix_len``-token prefix (K latent tokens, plus the
-        fan-out tokens in prefix mode), and the logits at the last prefix position
-        predict the first token — exactly mirroring the teacher-forced slice in
-        :meth:`forward`. In prefix-fan-out mode ``_past_kv`` returns None, so
-        ``attn_len`` reduces to ``inp.size(1)``.
+        Each step re-encodes the prefix and the tokens generated so far instead
+        of threading a growing cache, which keeps the positions identical to
+        those seen in :meth:`forward`. Sequences that have emitted
+        ``eos_token_id`` are padded with it.
         """
         B = z.size(0)
         device = z.device
         ctx = self._context(z)
-        prefix = self._prefix(z)  # (B, prefix_len, H)
+        prefix = self._prefix(z)
         embed = self._input_embeddings()
 
         generated: list[torch.Tensor] = []
         finished = torch.zeros(B, dtype=torch.bool, device=device)
-        cur_ids: torch.Tensor | None = None  # (B, t) tokens emitted so far
+        cur_ids: torch.Tensor | None = None  # (B, t)
 
         for step in range(max_len):
             if cur_ids is None:
                 inp = prefix
             else:
-                tok_emb = embed(cur_ids)  # (B, t, H)
+                tok_emb = embed(cur_ids)
                 if ctx is not None:
                     tok_emb = tok_emb + ctx
-                inp = torch.cat([prefix, tok_emb], dim=1)  # (B, K+t, H)
-            # Fresh cache each step (Cache.update mutates) — mirrors forward(),
-            # where the K memory slots always precede the recomputed sequence.
+                inp = torch.cat([prefix, tok_emb], dim=1)
             past = self._past_kv(z)
             attn_len = inp.size(1) + (self.kv_mem_len if past is not None else 0)
             attn = torch.ones(inp.size(0), attn_len, dtype=torch.long, device=device)
@@ -484,6 +443,7 @@ class VAEDecoder(nn.Module):
     def _sample(
         logits: torch.Tensor, strategy: str, temperature: float, top_p: float
     ) -> torch.Tensor:
+        """Pick the next token: argmax for ``"greedy"``, otherwise nucleus sampling."""
         if strategy == "greedy":
             return logits.argmax(dim=-1)
         scaled = logits / max(temperature, 1e-8)

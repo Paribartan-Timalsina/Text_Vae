@@ -1,11 +1,10 @@
-"""Quality gate: checks latent space quality before exporting latents."""
+"""Sanity checks on the latent space of a trained VAE."""
 
 from __future__ import annotations
 
 from typing import Tuple
 
 import torch
-import torch.nn.functional as F
 
 from src.config.schema import Config
 
@@ -16,30 +15,23 @@ def run_quality_gate(
     config: Config,
     device: torch.device,
 ) -> Tuple[bool, dict]:
-    """Evaluate latent quality and return a pass/fail report.
+    """Check the latent space against ``config.quality_gate``.
 
-    Checks performed
-    ----------------
-    1. ``recon_accuracy`` — fraction of tokens correctly reconstructed.
-    2. ``mean_kl`` — mean KL divergence across all positions/dims.
-    3. ``active_dims`` — number of latent dims with variance > threshold.
-    4. ``centroid_distance`` — L2 distance between answerable / unanswerable
-       latent centroids (mean over sequence positions).
+    The checks are:
 
-    Parameters
-    ----------
-    vae : SequenceVAE
-        Model in eval mode.
-    dataloader : DataLoader
-        Provides batches with keys ``answer_ids``, ``answer_mask``,
-        ``is_answerable``.
-    config : Config
-    device : torch.device
+    * ``recon_accuracy``: teacher-forced token accuracy.
+    * ``mean_kl``: KL to the prior, averaged over batches.
+    * ``active_dims``: latent coordinates whose posterior mean varies across
+      examples by more than the configured threshold.
+    * ``dead_slots`` and ``min_active_in_any_slot``: the same count per latent
+      token, to catch individual tokens that carry no information.
+    * ``centroid_distance``: L2 distance between the mean latents of
+      answerable and unanswerable examples.
 
     Returns
     -------
     (all_passed, report)
-        ``report`` maps check name -> ``{value, passed, threshold}``.
+        ``report`` maps each check to ``{"value", "passed", "threshold"}``.
     """
     qg = config.quality_gate
     vae.eval()
@@ -47,7 +39,7 @@ def run_quality_gate(
     all_token_correct = 0
     all_token_total = 0
     all_kl: list[torch.Tensor] = []
-    all_mu: list[torch.Tensor] = []  # (B, K, D) — sequence latent
+    all_mu: list[torch.Tensor] = []
     all_answerable: list[torch.Tensor] = []
 
     with torch.no_grad():
@@ -62,21 +54,15 @@ def run_quality_gate(
                 answer_ids, answer_mask, dec_ids, dec_mask
             )
 
-            # --- Token reconstruction accuracy (teacher-forced, decoder vocab) ---
             pred_ids = logits.argmax(dim=-1)  # (B, L)
             correct = ((pred_ids == dec_ids) * dec_mask).sum()
             total = dec_mask.sum()
             all_token_correct += correct.item()
             all_token_total += total.item()
 
-            # --- KL ---
-            # mu, log_var are sequence-shaped: (B, K, D). mean over batch
-            # then sum over (K, D) gives a single scalar per batch.
             kl_per_dim = -0.5 * (1 + log_var - mu.pow(2) - log_var.exp())  # (B, K, D)
-            kl_batch = kl_per_dim.mean(dim=0).sum()  # scalar
-            all_kl.append(kl_batch.cpu())
+            all_kl.append(kl_per_dim.mean(dim=0).sum().cpu())
 
-            # --- Collect mu for active dims + centroid distance ---
             all_mu.append(mu.cpu())
             all_answerable.append(is_answerable.cpu())
 
@@ -84,17 +70,14 @@ def run_quality_gate(
     mean_kl = float(torch.stack(all_kl).mean())
 
     mu_cat = torch.cat(all_mu, dim=0)  # (N, K, D)
-    # Flatten K and D into a single feature axis for active-dim and centroid
-    # statistics. A "dim" here is one (k, d) coordinate of the latent.
-    mu_flat = mu_cat.reshape(mu_cat.size(0), -1)  # (N, K*D)
+    mu_flat = mu_cat.reshape(mu_cat.size(0), -1)  # (N, K * D)
     ans_cat = torch.cat(all_answerable, dim=0)  # (N,)
 
-    # Active dims: variance across samples
-    variances = mu_flat.var(dim=0)  # (K*D,)
+    variances = mu_flat.var(dim=0)  # (K * D,)
     active_dims = int((variances > qg.active_dim_variance_threshold).sum().item())
 
-    # Per-slot active dims: catches single-slot collapse (some queries die while
-    # others stay alive — invisible to the flattened count above).
+    # The flattened count above cannot tell whether a single latent token has
+    # collapsed, so count active coordinates per token as well.
     variances_per_slot = mu_cat.var(dim=0)  # (K, D)
     active_per_slot = (variances_per_slot > qg.active_dim_variance_threshold).sum(
         dim=-1
@@ -102,7 +85,6 @@ def run_quality_gate(
     dead_slots = int((active_per_slot == 0).sum().item())
     min_active_in_any_slot = int(active_per_slot.min().item())
 
-    # Centroid distance
     ans_mask = ans_cat.bool()
     unans_mask = ~ans_mask
     if ans_mask.sum() > 0 and unans_mask.sum() > 0:

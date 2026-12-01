@@ -28,7 +28,7 @@ class TestTokenF1:
         assert token_f1("", "") == 1.0
 
     def test_known_value(self):
-        # pred="quick fox", gold="the quick brown fox" → overlap=2, P=1.0, R=0.5
+        # pred="quick fox", gold="the quick brown fox" -> overlap=2, P=1.0, R=0.5
         f1 = token_f1("quick fox", "the quick brown fox")
         assert 0.0 < f1 < 1.0
 

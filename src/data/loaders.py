@@ -2,22 +2,27 @@
 
 from __future__ import annotations
 
+import random
 from typing import Tuple
 
+from datasets import load_dataset
 from torch.utils.data import DataLoader, default_collate
 
 from src.config.schema import Config
-from src.data.tokenization import create_tokenizer, create_decoder_tokenizer
-from src.data.squad_dataset import SQuADDataset
+from src.data.entailment_dataset import (
+    EntailmentBankDataset,
+    collect_explanatory_sentences,
+)
 from src.data.sampler import create_balanced_sampler
+from src.data.squad_dataset import SQuADDataset
+from src.data.tokenization import create_decoder_tokenizer
 
-# Fields that contain plain strings or variable-length lists of strings —
-# default_collate cannot handle these (it requires equal-length sequences).
+# String-valued fields, which default_collate cannot stack.
 _SQUAD_STR_KEYS = {"answer_text", "all_answer_texts"}
 
 
 def _squad_collate(batch):
-    """Collate SQuAD samples, keeping string fields as plain Python lists."""
+    """Collate samples, keeping string fields as plain Python lists."""
     str_batch = {k: [sample[k] for sample in batch] for k in _SQUAD_STR_KEYS if k in batch[0]}
     tensor_batch = default_collate(
         [{k: v for k, v in sample.items() if k not in _SQUAD_STR_KEYS} for sample in batch]
@@ -27,16 +32,12 @@ def _squad_collate(batch):
 
 
 def _subsample_to_null_fraction(data, null_fraction: float, seed: int = 42):
-    """Return a copy of *data* whose unanswerable (NULL) examples are subsampled
-    so that ``n_null / (n_ans + n_null) ≈ null_fraction``.
+    """Drop unanswerable examples until they make up *null_fraction* of *data*.
 
-    All answerable examples are kept; only nulls are dropped. Deterministic
-    given *seed*. SQuAD v2 is ~33% null and the answerability-balanced sampler
-    inflates that to 50%, which starves the VAE's real-answer reconstruction.
+    All answerable examples are kept. The selection is deterministic for a
+    given *seed*.
     """
-    import random
-
-    answers = data["answers"]  # column access: list of {"text": [...], ...}
+    answers = data["answers"]
     ans_idx = [i for i, a in enumerate(answers) if len(a["text"]) > 0]
     null_idx = [i for i, a in enumerate(answers) if len(a["text"]) == 0]
 
@@ -57,30 +58,25 @@ def create_squad_dataloaders(
     tokenizer,
     null_train_fraction: float | None = None,
 ) -> Tuple[DataLoader, DataLoader]:
-    """Create training and validation DataLoaders for SQuAD v2.
+    """Training and validation DataLoaders over SQuAD v2 answers.
 
-    Splits the SQuAD v2 training set 90/10 (reproducible seed=42) so that
-    validation reflects in-distribution performance on held-out training
-    examples rather than the official test partition.
+    The SQuAD v2 training set is split 90/10 with a fixed seed, and the 10% is
+    used for validation.
 
     Parameters
     ----------
     null_train_fraction : float, optional
-        If set, the *training* set's NULL (unanswerable) examples are
-        subsampled to this fraction and the training loader uses plain
-        shuffling instead of the answerability-balanced sampler (which would
-        re-inflate nulls to 50%). The validation set is left at its natural
-        distribution. When ``None`` (e.g. for ``export_latents``) the original
-        balanced-sampler behaviour over the full dataset is preserved.
+        If given, unanswerable examples in the training split are subsampled
+        to this fraction and batches are drawn by plain shuffling. If None,
+        the full split is used with a sampler that balances answerable and
+        unanswerable examples. The validation split is never resampled.
     """
-    from datasets import load_dataset
-
     raw_train = load_dataset("squad_v2", split="train")
     splits = raw_train.train_test_split(test_size=0.1, seed=42)
 
     decoder_tokenizer = create_decoder_tokenizer(config.decoder.model_name)
     ds_kwargs = dict(
-        split="train",  # unused when data= is provided; kept for interface compat
+        split="train",
         tokenizer=tokenizer,
         max_context_len=config.encoder.max_context_len,
         max_question_len=config.encoder.max_question_len,
@@ -97,9 +93,7 @@ def create_squad_dataloaders(
     val_ds = SQuADDataset(**ds_kwargs, data=splits["test"])
 
     if null_train_fraction is not None:
-        # Composition is already rebalanced to the requested null fraction, so
-        # iterate it directly with plain shuffling. Do NOT use the balanced
-        # sampler here — it equalises the classes and would undo the subsample.
+        # The balanced sampler would undo the subsampling, so shuffle instead.
         train_loader = DataLoader(
             train_ds,
             batch_size=config.vae_training.batch_size,
@@ -133,24 +127,16 @@ def create_entailment_dataloaders(
     config: Config,
     tokenizer,
 ) -> Tuple[DataLoader, DataLoader]:
-    """Train/val DataLoaders over EntailmentBank explanatory sentences.
+    """Training and validation DataLoaders over EntailmentBank sentences.
 
-    Follows the LangVAE paper (arXiv:2505.00004): all explanatory sentences,
-    deduplicated, 99/1 split (seed=42). No NULLs, so no balanced sampler and no
-    null subsampling — plain shuffling. Emits the SQuAD batch schema so the rest
-    of the VAE pipeline is unchanged.
+    Uses the deduplicated explanatory sentences with a 99/1 train/validation
+    split, as in LangVAE (Carvalho et al., 2025). Batches have the same keys
+    as the SQuAD loaders.
     """
-    from src.data.entailment_dataset import (
-        EntailmentBankDataset,
-        collect_explanatory_sentences,
-    )
-
     sentences = collect_explanatory_sentences()
 
-    # 99/1 split, deterministic. Shuffle once with a fixed seed so the held-out
-    # 1% is a random slice rather than the tail of the dedup-ordered pool.
-    import random
-
+    # Shuffle with a fixed seed before splitting so that the held-out 1% is a
+    # random sample of the corpus.
     rng = random.Random(42)
     order = list(range(len(sentences)))
     rng.shuffle(order)
@@ -194,12 +180,10 @@ def create_vae_dataloaders(
     tokenizer,
     null_train_fraction: float | None = None,
 ) -> Tuple[DataLoader, DataLoader]:
-    """Dispatch to the VAE training corpus selected by ``vae_training.dataset``.
+    """Build the DataLoaders for the corpus named by ``vae_training.dataset``.
 
-    ``"squad_v2"`` → :func:`create_squad_dataloaders` (honours
-    ``null_train_fraction``). ``"entailment_bank"`` →
-    :func:`create_entailment_dataloaders` (no NULLs; ``null_train_fraction`` is
-    ignored).
+    ``null_train_fraction`` only applies to ``"squad_v2"``; EntailmentBank has
+    no unanswerable examples.
     """
     name = config.vae_training.dataset
     if name == "squad_v2":

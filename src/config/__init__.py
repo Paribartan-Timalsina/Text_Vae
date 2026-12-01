@@ -1,5 +1,8 @@
+"""Configuration schema, loading and validation."""
+
 from src.config.schema import (
     Config,
+    DecoderConfig,
     EncoderConfig,
     VAEArchConfig,
     VAETrainingConfig,

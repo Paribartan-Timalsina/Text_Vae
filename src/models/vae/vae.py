@@ -1,9 +1,9 @@
-"""SequenceVAE — frozen pretrained encoder + frozen pretrained causal-LM decoder.
+"""SequenceVAE: a sentence VAE built from frozen pretrained language models.
 
-The encoder (e.g. BERT) and decoder (e.g. GPT-2) are pretrained and frozen; only
-the Perceiver pool, the variational heads, the latent-injection projections, and
-(optionally) LoRA adapters are trained. This is the LangVAE backbone, with this
-repo's additions: a K-token *sequence* latent and per-position latent injection.
+A frozen encoder (e.g. BERT) and a frozen causal-LM decoder (e.g. GPT-2) are
+connected through a latent of K tokens. The trained parameters are the
+encoder's attention pool and variational heads, the decoder's latent-injection
+projections and, optionally, LoRA adapters on the decoder.
 """
 
 from __future__ import annotations
@@ -19,15 +19,14 @@ from .loss import compute_vae_loss, compute_bow_loss, compute_consistency_loss
 
 
 class SequenceVAE(nn.Module):
-    """Full sequence VAE over frozen pretrained backbones.
+    """Sentence VAE over frozen pretrained backbones.
 
     Parameters
     ----------
     config : Config
-        Full config (uses ``encoder``, ``decoder``, ``vae_arch`` sections).
+        Uses the ``encoder``, ``decoder`` and ``vae_arch`` sections.
     encoder_vocab_size : int
-        ``len(encoder_tokenizer)`` — used to resize the frozen encoder's input
-        embeddings for added special tokens like ``[NULL_ANS]``.
+        Size of the encoder tokenizer, including added special tokens.
     """
 
     def __init__(self, config: Config, encoder_vocab_size: int) -> None:
@@ -62,21 +61,21 @@ class SequenceVAE(nn.Module):
             fanout_mode=config.decoder.fanout_mode,
         )
 
-        # Optional bag-of-words head over the DECODER vocabulary, predicted from
-        # the K-pooled latent (anti-collapse signal independent of the decoder).
         if arch.use_bow_head:
             self.bow_head = nn.Linear(arch.latent_dim, self.decoder.vocab_size)
         else:
             self.bow_head = None
 
-    # ------------------------------------------------------------------
     def encode(
         self,
         token_ids: torch.Tensor,
         mask: torch.Tensor,
         deterministic: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Encode encoder-tokenized text → ``(z, μ, log_var)`` each ``(B, K, D)``."""
+        """Return ``(z, mu, log_var)``, each of shape ``(B, K, D)``.
+
+        With ``deterministic=True``, ``z`` is the posterior mean.
+        """
         mu, log_var = self.encoder(token_ids, mask)
         z = reparameterize(mu, log_var, deterministic=deterministic)
         return z, mu, log_var
@@ -89,13 +88,12 @@ class SequenceVAE(nn.Module):
         word_dropout: float = 0.0,
         mask_token_id: int | None = None,
     ) -> torch.Tensor:
-        """Teacher-forced decode → logits ``(B, L, vocab_size)``."""
+        """Teacher-forced decoding. Returns logits ``(B, L, vocab_size)``."""
         return self.decoder(
             dec_token_ids, z, dec_mask,
             word_dropout=word_dropout, mask_token_id=mask_token_id,
         )
 
-    # ------------------------------------------------------------------
     def forward(
         self,
         enc_ids: torch.Tensor,
@@ -114,11 +112,14 @@ class SequenceVAE(nn.Module):
         consistency_weight: float = 0.0,
         consistency_temp: float = 1.0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, dict]:
-        """Full forward pass (teacher-forced).
+        """Encode, decode with teacher forcing, and compute the loss.
 
-        ``enc_ids``/``enc_mask`` are encoder-tokenized (BERT); ``dec_ids``/
-        ``dec_mask`` are decoder-tokenized (GPT-2) and are the reconstruction
-        target. Returns ``(logits, z, μ, log_var, loss_dict)``.
+        ``enc_ids`` and ``dec_ids`` hold the same text in the encoder's and the
+        decoder's vocabulary; ``dec_ids`` is the reconstruction target.
+
+        Returns ``(logits, z, mu, log_var, loss_dict)``. ``loss_dict`` has the
+        keys ``total``, ``recon``, ``kl``, ``bow``, ``recon_zonly`` and
+        ``consistency``; terms that are switched off are zero.
         """
         z, mu, log_var = self.encode(enc_ids, enc_mask)
 
@@ -137,14 +138,13 @@ class SequenceVAE(nn.Module):
 
         bow = total.new_zeros(())
         if self.bow_head is not None and bow_weight > 0.0:
-            bow_logits = self.bow_head(z.mean(dim=1))  # (B, V_dec)
+            bow_logits = self.bow_head(z.mean(dim=1))  # (B, V)
             bow = compute_bow_loss(bow_logits, dec_ids, dec_mask)
             total = total + bow_weight * bow
 
-        # z-only auxiliary pass — a SECOND decode of the same decoder with every
-        # input token masked (word_dropout=1.0), so it must reconstruct from z alone.
-        # Reused by BOTH z-forcing (hard-gold target) and consistency distillation
-        # (soft teacher target), so it runs at most ONCE per step.
+        # Second decoding pass with every input token masked, so the sentence
+        # has to be reconstructed from z alone. The z-forcing and consistency
+        # terms share this pass.
         recon_zonly = total.new_zeros(())
         consistency = total.new_zeros(())
         want_zonly = (zforce_weight > 0.0 or consistency_weight > 0.0)
@@ -161,9 +161,6 @@ class SequenceVAE(nn.Module):
                 )
                 total = total + zforce_weight * recon_zonly
             if consistency_weight > 0.0:
-                # Distill the fluent MAIN pass (teacher) into the z-only pass
-                # (student): KL(teacher || student). Teacher is detached inside the
-                # helper, so gradients flow only into the z-only path.
                 consistency = compute_consistency_loss(
                     logits, zonly_logits, dec_mask, temperature=consistency_temp,
                 )
@@ -175,7 +172,6 @@ class SequenceVAE(nn.Module):
         }
         return logits, z, mu, log_var, loss_dict
 
-    # ------------------------------------------------------------------
     def decode_to_tokens(
         self,
         z: torch.Tensor,
@@ -184,7 +180,7 @@ class SequenceVAE(nn.Module):
         eos_token_id: int | None = None,
         **kwargs,
     ) -> torch.Tensor:
-        """Autoregressively decode latent z → decoder token ids ``(B, max_len)``."""
+        """Autoregressively decode ``z`` to token ids ``(B, max_len)``."""
         if max_len is None:
             max_len = self.config.decoder.max_answer_len
         return self.decoder.generate(

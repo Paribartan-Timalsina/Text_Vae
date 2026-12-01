@@ -33,22 +33,10 @@ def save_checkpoint(
     step: int,
     metrics: dict[str, Any],
 ) -> None:
-    """Save a training checkpoint to *path*.
+    """Save model, optimizer, scheduler and EMA state to *path*.
 
-    Parameters
-    ----------
-    path : str or Path
-        Output ``.pt`` file path.
-    model : nn.Module
-    optimizer : Optimizer
-    scheduler : LambdaLR (or any scheduler with state_dict)
-    ema : EMAManager
-    config : Config
-        The full config dataclass (serialised via ``to_dict()``).
-    step : int
-        Current training step.
-    metrics : dict
-        Arbitrary metrics dict to store alongside the checkpoint.
+    The configuration is stored as a plain dict so that the model can be
+    rebuilt from the checkpoint alone.
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -66,22 +54,9 @@ def save_checkpoint(
 
 
 def load_checkpoint(path: str | Path) -> dict:
-    """Load a checkpoint and validate that all required keys are present.
+    """Load a checkpoint onto the CPU.
 
-    Parameters
-    ----------
-    path : str or Path
-        Path to the ``.pt`` file.
-
-    Returns
-    -------
-    dict
-        The full checkpoint dict.
-
-    Raises
-    ------
-    CheckpointMissingKeyError
-        If any expected key is absent from the checkpoint.
+    Raises CheckpointMissingKeyError if an expected key is absent.
     """
     path = Path(path)
     ckpt = torch.load(path, map_location="cpu", weights_only=False)

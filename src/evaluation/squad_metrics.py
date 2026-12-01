@@ -1,4 +1,4 @@
-"""SQuAD-style evaluation metrics: Exact Match and Token F1."""
+"""SQuAD-style exact match and token F1."""
 
 from __future__ import annotations
 
@@ -8,40 +8,12 @@ from .normalize import normalize_answer
 
 
 def exact_match(pred: str, gold: str) -> float:
-    """Return 1.0 if normalized strings are identical, else 0.0.
-
-    Parameters
-    ----------
-    pred : str
-        Model prediction.
-    gold : str
-        Ground truth answer.
-
-    Returns
-    -------
-    float
-        1.0 for match, 0.0 otherwise.
-    """
+    """1.0 if the normalised strings are identical, else 0.0."""
     return float(normalize_answer(pred) == normalize_answer(gold))
 
 
 def token_f1(pred: str, gold: str) -> float:
-    """Compute token-level F1 between prediction and gold answer.
-
-    Both strings are normalized before splitting into tokens.
-
-    Parameters
-    ----------
-    pred : str
-        Model prediction.
-    gold : str
-        Ground truth answer.
-
-    Returns
-    -------
-    float
-        Token F1 in [0, 1].
-    """
+    """Token-level F1 between the normalised prediction and reference."""
     pred_tokens = normalize_answer(pred).split()
     gold_tokens = normalize_answer(gold).split()
 
@@ -61,29 +33,29 @@ def token_f1(pred: str, gold: str) -> float:
 
     precision = common / len(pred_tokens)
     recall = common / len(gold_tokens)
-    f1 = 2 * precision * recall / (precision + recall)
-    return f1
+    return 2 * precision * recall / (precision + recall)
 
 
 def compute_squad_metrics(
     predictions: list[str],
     references: list[list[str]],
 ) -> dict:
-    """Compute SQuAD metrics over a dataset.
+    """Exact match and F1 over a dataset, with the SQuAD v2 conventions.
 
     Parameters
     ----------
     predictions : list[str]
-        Model predictions. Empty string means "unanswerable".
+        One prediction per example. An empty string predicts "unanswerable".
     references : list[list[str]]
-        Per-example list of valid answers. An empty list (or list containing
-        only "") means the example is unanswerable.
+        The acceptable answers of each example. An example with no non-empty
+        reference is unanswerable and is scored 1 for an empty prediction.
 
     Returns
     -------
     dict
-        Keys: em, f1, has_ans_em, has_ans_f1, no_ans_accuracy,
-              total, has_ans_count, no_ans_count.
+        ``em`` and ``f1`` over all examples, ``has_ans_em`` and ``has_ans_f1``
+        over answerable ones, ``no_ans_accuracy`` over unanswerable ones, and
+        the counts ``total``, ``has_ans_count`` and ``no_ans_count``.
     """
     total = len(predictions)
     em_scores: list[float] = []
@@ -93,7 +65,6 @@ def compute_squad_metrics(
     no_ans_correct: list[float] = []
 
     for pred, golds in zip(predictions, references):
-        # Determine if example is answerable
         is_answerable = bool(golds) and any(g.strip() for g in golds)
 
         if is_answerable:
@@ -104,7 +75,6 @@ def compute_squad_metrics(
             has_ans_em.append(best_em)
             has_ans_f1.append(best_f1)
         else:
-            # Unanswerable: prediction of "" is correct
             correct = float(pred.strip() == "")
             em_scores.append(correct)
             f1_scores.append(correct)

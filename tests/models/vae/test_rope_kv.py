@@ -1,10 +1,10 @@
-"""Correctness of the RoPE-aware KV fan-out.
+"""Tests for key/value injection on rotary-position decoders.
 
-The decoder rotates the injected keys itself (a family/version-robust reimplement
-of RoPE). These tests pin that reimplementation to transformers' own
-``apply_rotary_pos_emb`` so the two can never drift, check the RoPE-detection +
-rotary-fetch helpers, and verify end-to-end that ``_past_kv`` injects correctly
-rotated keys (and un-rotated values) on a real RoPE decoder.
+The decoder rotates the injected keys with its own implementation of RoPE.
+These tests compare that implementation with ``apply_rotary_pos_emb`` from
+transformers, check the helpers that detect RoPE and locate the rotary
+module, and check that ``_past_kv`` returns rotated keys and unrotated values
+on a small Llama model.
 """
 
 from __future__ import annotations
@@ -16,8 +16,7 @@ from src.models.vae.decoder import _rotate_half, _find_rotary_emb, _decoder_uses
 
 
 def test_rotate_half_matches_transformers_apply_rope():
-    """Our ``k*cos + rotate_half(k)*sin`` must equal transformers'
-    ``apply_rotary_pos_emb`` on the same (cos, sin, k)."""
+    """``k * cos + rotate_half(k) * sin`` matches ``apply_rotary_pos_emb``."""
     llama = pytest.importorskip("transformers.models.llama.modeling_llama")
     from transformers import LlamaConfig, LlamaForCausalLM
 
@@ -36,9 +35,9 @@ def test_rotate_half_matches_transformers_apply_rope():
 
     k = torch.randn(1, cfg.num_key_value_heads, M, head_dim)
     q = torch.zeros_like(k)
-    _, k_ref = llama.apply_rotary_pos_emb(q, k, cos, sin)  # library
+    _, k_ref = llama.apply_rotary_pos_emb(q, k, cos, sin)
 
-    c, s = cos[0], sin[0]  # (M, head_dim) broadcast over (…, M, head_dim)
+    c, s = cos[0], sin[0]  # (M, head_dim)
     k_ours = k * c + _rotate_half(k) * s
 
     assert torch.allclose(k_ours, k_ref, atol=1e-5), "rotation drifted from transformers"
@@ -52,9 +51,8 @@ def test_rope_detection():
 
 
 def test_past_kv_injected_keys_are_correctly_rotated(tmp_path):
-    """End-to-end: the keys our ``_past_kv`` injects on a RoPE decoder must equal
-    the model's own ``apply_rotary_pos_emb`` of the same raw keys at positions
-    0..M-1, and the values must be left un-rotated. (Eval mode → kv_dropout off.)"""
+    """Injected keys equal the model's own rotation of the raw keys at
+    positions 0..M-1, and values are left unrotated."""
     llama = pytest.importorskip("transformers.models.llama.modeling_llama")
     from transformers import LlamaConfig, LlamaForCausalLM
     from src.models.vae.decoder import VAEDecoder
@@ -70,7 +68,7 @@ def test_past_kv_injected_keys_are_correctly_rotated(tmp_path):
     dec = VAEDecoder(d, latent_dim=16, num_latent_tokens=1, max_answer_len=10,
                      use_lora=False, deep_inject=True, kv_fanout_len=M, fanout_mode="kv")
     assert dec.rope_kv, "kv mode on a Llama should enable rope_kv"
-    dec.eval()  # dropout off so the reconstruction is deterministic
+    dec.eval()  # disables dropout on the memory
 
     z = torch.randn(1, 1, 16)
     with torch.no_grad():
@@ -78,7 +76,7 @@ def test_past_kv_injected_keys_are_correctly_rotated(tmp_path):
         raw = (dec.kv_proj(pooled)
                .view(1, dec.n_layer, 2, dec.n_kv_head, M, dec.kv_head_dim)
                .permute(1, 2, 0, 3, 4, 5).to(dec.compute_dtype))
-        raw_k0, raw_v0 = raw[0, 0], raw[0, 1]  # layer-0 key/value (1, n_kv_head, M, hd)
+        raw_k0, raw_v0 = raw[0, 0], raw[0, 1]  # layer 0: (1, n_kv_head, M, hd)
         rot = _find_rotary_emb(dec.lm)
         cos, sin = rot(raw_k0, torch.arange(M).unsqueeze(0))
         _, ref_keys = llama.apply_rotary_pos_emb(torch.zeros_like(raw_k0), raw_k0, cos, sin)
